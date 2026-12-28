@@ -1,0 +1,115 @@
+name: sorane-pdf
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  pdf-and-wasm:
+    name: sorane-pdf crate, CLI & @sorane/pdf Wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - name: Install Rust and Wasm target
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --component rustfmt --component clippy --target wasm32-unknown-unknown
+          rustup override set 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "pdf-ci"
+      - name: Cache wasm-bindgen-cli
+        id: cache-wasm-bindgen
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-0.2.131-${{ runner.os }}-1.96.0
+      - name: Install wasm-bindgen-cli
+        if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
+        run: cargo install --locked --force wasm-bindgen-cli --version 0.2.131
+      - name: Format, clippy, rustdoc, wasm32 check, and tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked --all-features --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
+          RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown --all-features --lib
+          cargo check --locked --target wasm32-unknown-unknown --features wasm --lib
+          cargo check --locked --target wasm32-unknown-unknown --features wasm-full --lib
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features --lib
+          cargo test --locked --no-default-features
+          cargo test --locked --all-features
+      - name: Build and verify @sorane/pdf Wasm package (full and compact)
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          repo_dir="$(pwd)"
+          remap="--remap-path-prefix=${HOME}=HOME --remap-path-prefix=${cargo_home}/registry/src=crates.io --remap-path-prefix=${cargo_home}/git/checkouts=git --remap-path-prefix=${rustup_home}=rustup --remap-path-prefix=${repo_dir}=."
+          export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap}"
+          scripts/check-binary-paths.sh --self-test
+          wasm/build.sh "$RUNNER_TEMP/sorane-pdf-wasm"
+          scripts/check-binary-paths.sh "$RUNNER_TEMP/sorane-pdf-wasm"
+          node scripts/test-pdf-wasm.mjs "$RUNNER_TEMP/sorane-pdf-wasm"
+          node scripts/test-pdf-wasm.mjs "$RUNNER_TEMP/sorane-pdf-wasm" --compact
+
+  windows-check:
+    name: Windows CLI compilation check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "pdf-windows-check"
+      - name: Check sorane-pdf binary on Windows
+        shell: bash
+        run: cargo check --locked --features cli --bin sorane-pdf
+
+  release-binary-paths:
+    name: Release binary path-leak check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "pdf-release-paths"
+      - name: Build release CLI with path remapping and check for leaks
+        run: |
+          scripts/check-binary-paths.sh --self-test
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          repo_dir="$(pwd)"
+          remap="--remap-path-prefix=${HOME}=HOME --remap-path-prefix=${cargo_home}/registry/src=crates.io --remap-path-prefix=${cargo_home}/git/checkouts=git --remap-path-prefix=${rustup_home}=rustup --remap-path-prefix=${repo_dir}=."
+          export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap}"
+          cargo build --locked --release --features cli --bin sorane-pdf
+          scripts/check-binary-paths.sh target/release/sorane-pdf
