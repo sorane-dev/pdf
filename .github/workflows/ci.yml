@@ -57,6 +57,7 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown --no-default-features --lib
           cargo test --locked --no-default-features
           cargo test --locked --all-features
+          cargo package --locked
       - name: Build and verify @sorane/pdf Wasm package (full and compact)
         run: |
           cargo_home="${CARGO_HOME:-$HOME/.cargo}"
