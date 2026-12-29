@@ -44,7 +44,7 @@ function buildMinimalPdfBytes() {
   const streamBody =
     "q 0 0 200 100 re W n /Sh1 sh Q BT /F1 12 Tf 20 50 Td (Hello Sorane PDF) Tj ET";
   const objects = [
-    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+    "1 0 obj\n<< /Type /Catalog /Pages 2 0 R /PageLabels << /Nums [0 << /S /r >>] >> >>\nendobj\n",
     "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
     "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> /Shading << /Sh1 6 0 R >> >> /Contents 5 0 R >>\nendobj\n",
     "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
@@ -68,19 +68,29 @@ function buildMinimalPdfBytes() {
 
 const samplePdf = buildMinimalPdfBytes();
 
-// 1. Inspect
+// 1. Inspect (including new PageLabels and password option passthrough)
 const inspected = await pdfMod.inspectPdf(samplePdf, opts);
 assert.equal(inspected.page_count, 1);
+assert.deepEqual(inspected.page_labels, ["i"]);
+const inspectedWithPw = await pdfMod.inspectPdf(samplePdf, { ...opts, password: "" });
+assert.equal(inspectedWithPw.page_count, 1);
 
-// 2. Render SVG (with Axial Shading, Strict-CSP check) & HTML
+// 2. Render SVG (with Axial Shading, Strict-CSP check) & HTML (including password option)
 const svg = await pdfMod.renderPdfPageSvg(samplePdf, 1, opts);
 assert.ok(svg.startsWith("<svg"), "expected SVG output");
 assert.ok(svg.includes("Hello Sorane PDF"), "expected text in rendered SVG");
 assert.ok(svg.includes("<linearGradient"), "expected axial shading linearGradient");
 assert.ok(!svg.includes("style="), "SVG must never emit inline style=");
 
-const html = await pdfMod.renderPdfPagesHtml(samplePdf, opts);
+const svgWithPw = await pdfMod.renderPdfPageSvg(samplePdf, 1, { ...opts, password: "" });
+assert.ok(svgWithPw.includes("Hello Sorane PDF"));
+
+const pagesWithPw = await pdfMod.renderPdfPagesSvg(samplePdf, { ...opts, maxPages: 4, password: "" });
+assert.equal(pagesWithPw.length, 1);
+
+const html = await pdfMod.renderPdfPagesHtml(samplePdf, { ...opts, password: "" });
 assert.ok(html.includes("<svg"));
+assert.ok(html.includes("Page i"), "expected logical page label in HTML caption");
 
 // 3. Static security audit & CDR
 const audit = await pdfMod.auditPdfSecurity(samplePdf, opts);

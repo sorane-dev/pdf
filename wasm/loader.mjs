@@ -77,10 +77,14 @@ export async function initPdf(options = {}) {
 }
 
 /**
- * Inspect raw PDF bytes and return a JSON string describing metadata, XMP, text, and embedded files.
+ * Inspect raw PDF bytes and return a JSON string describing metadata, XMP, Tagged PDF structure,
+ * page labels, text, and embedded files. Pass `options.password` to unlock password-protected PDFs.
  */
 export async function inspectPdfJson(input, options = {}) {
   const mod = await initPdf(options);
+  if (options.password !== undefined) {
+    return mod.inspect_pdf_with_password_json(toBytes(input), options.password);
+  }
   return mod.inspect_pdf_json(toBytes(input));
 }
 
@@ -93,17 +97,29 @@ export async function inspectPdf(input, options = {}) {
 
 /**
  * Render a single 1-indexed PDF page into a Strict-CSP-safe standalone SVG document.
+ * Pass `options.password` to unlock password-protected PDFs.
  */
 export async function renderPdfPageSvg(input, pageNumber, options = {}) {
   const mod = await initPdf(options);
+  if (options.password !== undefined) {
+    return mod.render_pdf_page_svg_with_password(toBytes(input), pageNumber, options.password);
+  }
   return mod.render_pdf_page_svg(toBytes(input), pageNumber);
 }
 
 /**
  * Render up to `options.maxPages` (default 16) PDF pages into Strict-CSP-safe SVG records as JSON.
+ * Pass `options.password` to unlock password-protected PDFs.
  */
 export async function renderPdfPagesSvgJson(input, options = {}) {
   const mod = await initPdf(options);
+  if (options.password !== undefined) {
+    return mod.render_pdf_pages_svg_with_password_json(
+      toBytes(input),
+      options.maxPages,
+      options.password,
+    );
+  }
   return mod.render_pdf_pages_svg_json(toBytes(input), options.maxPages);
 }
 
@@ -116,9 +132,17 @@ export async function renderPdfPagesSvg(input, options = {}) {
 
 /**
  * Render up to `options.maxPages` (default 16) PDF pages into a Strict-CSP-safe HTML fragment.
+ * Pass `options.password` to unlock password-protected PDFs.
  */
 export async function renderPdfPagesHtml(input, options = {}) {
   const mod = await initPdf(options);
+  if (options.password !== undefined) {
+    return mod.render_pdf_pages_html_with_password(
+      toBytes(input),
+      options.maxPages,
+      options.password,
+    );
+  }
   return mod.render_pdf_pages_html(toBytes(input), options.maxPages);
 }
 

@@ -16,8 +16,9 @@ use std::{
 
 use sorane_pdf::{
     PdfAfRelationship, PdfAttachmentSpec, PdfDisarmOptions, audit_pdf_security, disarm_pdf,
-    embed_pdf_a3_hybrid, inspect_pdf, render_pdf_page_svg, render_pdf_pages_html,
-    render_pdf_pages_svg, verify_pdf_signatures,
+    embed_pdf_a3_hybrid, inspect_pdf, inspect_pdf_with_password, render_pdf_page_svg,
+    render_pdf_page_svg_with_password, render_pdf_pages_html, render_pdf_pages_svg,
+    render_pdf_pages_svg_with_password, verify_pdf_signatures,
 };
 use sorane_trust::{SignatureValidation, VerifyOptions};
 
@@ -64,8 +65,8 @@ fn print_usage() {
 sorane-pdf {ver} — Pure-Rust PDF inspector, SVG renderer, auditor, CDR, PAdES verifier & PDF/A-3 embedder
 
 USAGE:
-  sorane-pdf inspect <file.pdf> [--json]
-  sorane-pdf render <file.pdf> [--page N | --max-pages N] [--format svg|html] [--out <path>]
+  sorane-pdf inspect <file.pdf> [--password <pw>] [--json]
+  sorane-pdf render <file.pdf> [--page N | --max-pages N] [--password <pw>] [--format svg|html] [--out <path>]
   sorane-pdf audit <file.pdf> [--json]
   sorane-pdf disarm <in.pdf> --out <out.pdf> [--strict] [--json]
   sorane-pdf verify <file.pdf> [--trust-anchor <pem/der>...] [--jp-public-preset] [--verification-time <unix>] [--json]
@@ -80,30 +81,66 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 
 fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<&str> = None;
+    let mut password: Option<&str> = None;
     let mut json = false;
-    for arg in args {
-        match arg.as_str() {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
             "--json" => json = true,
+            "--password" => {
+                i += 1;
+                password = Some(args.get(i).ok_or("--password requires a value")?);
+            }
             a if !a.starts_with('-') && input.is_none() => input = Some(a),
             other => return Err(format!("unexpected argument '{other}'")),
         }
+        i += 1;
     }
     let path = input.ok_or_else(|| "inspect requires <file.pdf>".to_owned())?;
     let bytes = read_file(path)?;
-    let info = inspect_pdf(&bytes).map_err(|e| e.to_string())?;
+    let info = match password {
+        Some(pw) => inspect_pdf_with_password(&bytes, pw),
+        None => inspect_pdf(&bytes),
+    }
+    .map_err(|e| e.to_string())?;
     if json {
         let out = serde_json::to_string_pretty(&info).map_err(|e| e.to_string())?;
         println!("{out}");
     } else {
         println!("PDF {} ({} page(s))", info.version, info.page_count);
+        if info.encrypted {
+            println!("Encrypted: true (decrypted: {})", info.decrypted);
+        }
+        if let Some(ref pdfa) = info.pdfa_conformance {
+            println!("PDF/A: {}", pdfa.label);
+        }
         if let Some(ref title) = info.title {
             println!("Title: {title}");
         }
         if let Some(ref author) = info.author {
             println!("Author: {author}");
         }
+        if info.is_tagged {
+            println!("Tagged: true ({} root node(s))", info.structure_tree.len());
+        }
+        if !info.page_labels.is_empty() {
+            let preview: Vec<&str> = info
+                .page_labels
+                .iter()
+                .take(8)
+                .map(String::as_str)
+                .collect();
+            let suffix = if info.page_labels.len() > 8 {
+                ", ..."
+            } else {
+                ""
+            };
+            println!("Page labels: {}{suffix}", preview.join(", "));
+        }
         println!(
-            "Signatures: {} | DSS: {} | Embedded files: {}",
+            "Outlines: {} | OutputIntents: {} | Signatures: {} | DSS: {} | Embedded files: {}",
+            info.outlines.len(),
+            info.output_intents.len(),
             info.signature_field_count,
             info.has_dss,
             info.embedded_files.len()
@@ -116,6 +153,7 @@ fn cmd_render(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<&str> = None;
     let mut page: Option<u32> = None;
     let mut max_pages: usize = 16;
+    let mut password: Option<&str> = None;
     let mut format = "html";
     let mut out_path: Option<&str> = None;
 
@@ -136,6 +174,10 @@ fn cmd_render(args: &[String]) -> Result<ExitCode, String> {
                 max_pages = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --max-pages '{v}'"))?;
+            }
+            "--password" => {
+                i += 1;
+                password = Some(args.get(i).ok_or("--password requires a value")?);
             }
             "--format" => {
                 i += 1;
@@ -163,15 +205,32 @@ fn cmd_render(args: &[String]) -> Result<ExitCode, String> {
     let output_str = match format {
         "svg" => {
             let p = page.unwrap_or(1);
-            let rendered = render_pdf_page_svg(&bytes, p).map_err(|e| e.to_string())?;
+            let rendered = match password {
+                Some(pw) => render_pdf_page_svg_with_password(&bytes, p, pw),
+                None => render_pdf_page_svg(&bytes, p),
+            }
+            .map_err(|e| e.to_string())?;
             rendered.svg
         }
         _ => {
-            let info = inspect_pdf(&bytes).map_err(|e| e.to_string())?;
+            let info = match password {
+                Some(pw) => inspect_pdf_with_password(&bytes, pw),
+                None => inspect_pdf(&bytes),
+            }
+            .map_err(|e| e.to_string())?;
             let pages = if let Some(p) = page {
-                vec![render_pdf_page_svg(&bytes, p).map_err(|e| e.to_string())?]
+                let rendered = match password {
+                    Some(pw) => render_pdf_page_svg_with_password(&bytes, p, pw),
+                    None => render_pdf_page_svg(&bytes, p),
+                }
+                .map_err(|e| e.to_string())?;
+                vec![rendered]
             } else {
-                render_pdf_pages_svg(&bytes, max_pages).map_err(|e| e.to_string())?
+                match password {
+                    Some(pw) => render_pdf_pages_svg_with_password(&bytes, max_pages, pw),
+                    None => render_pdf_pages_svg(&bytes, max_pages),
+                }
+                .map_err(|e| e.to_string())?
             };
             render_pdf_pages_html(&info, &pages)
         }

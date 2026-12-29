@@ -18,8 +18,9 @@ use sorane_trust::{
 use crate::{
     PdfAfRelationship, PdfAttachmentSpec, PdfAuditOptions, PdfDisarmOptions, PdfDisarmReport,
     PdfError, audit_pdf_security_with_options, disarm_pdf, embed_pdf_a3_hybrid,
-    embed_pdf_attachments, embed_pdf_xmp, inspect_pdf, render_pdf_page_svg, render_pdf_pages_html,
-    render_pdf_pages_svg,
+    embed_pdf_attachments, embed_pdf_xmp, inspect_pdf, inspect_pdf_with_password,
+    render_pdf_page_svg, render_pdf_page_svg_with_password, render_pdf_pages_html,
+    render_pdf_pages_svg, render_pdf_pages_svg_with_password,
 };
 
 #[cfg(feature = "pades")]
@@ -77,13 +78,37 @@ struct TrustPresetJson<'a> {
 
 /// Inspect raw PDF bytes and serialize [`crate::PdfInspection`] as JSON.
 pub fn inspect_pdf_json(bytes: &[u8]) -> Result<String, PdfError> {
-    let info = inspect_pdf(bytes)?;
+    inspect_pdf_with_password_json(bytes, None)
+}
+
+/// Inspect raw PDF bytes using an optional user/owner password and serialize [`crate::PdfInspection`] as JSON.
+pub fn inspect_pdf_with_password_json(
+    bytes: &[u8],
+    password: Option<&str>,
+) -> Result<String, PdfError> {
+    let info = match password {
+        Some(pw) => inspect_pdf_with_password(bytes, pw)?,
+        None => inspect_pdf(bytes)?,
+    };
     serialize_json(&info)
 }
 
 /// Render a single 1-indexed PDF page into a Strict-CSP-safe standalone SVG document.
 pub fn render_pdf_page_svg_str(bytes: &[u8], page_number: u32) -> Result<String, PdfError> {
-    Ok(render_pdf_page_svg(bytes, page_number)?.svg)
+    render_pdf_page_svg_with_password_str(bytes, page_number, None)
+}
+
+/// Render a single 1-indexed PDF page (with an optional password) into a Strict-CSP-safe standalone SVG document.
+pub fn render_pdf_page_svg_with_password_str(
+    bytes: &[u8],
+    page_number: u32,
+    password: Option<&str>,
+) -> Result<String, PdfError> {
+    let rendered = match password {
+        Some(pw) => render_pdf_page_svg_with_password(bytes, page_number, pw)?,
+        None => render_pdf_page_svg(bytes, page_number)?,
+    };
+    Ok(rendered.svg)
 }
 
 /// Render up to `max_pages` (default 16, clamped to `1..=64`) PDF pages as JSON.
@@ -91,8 +116,20 @@ pub fn render_pdf_pages_svg_json(
     bytes: &[u8],
     max_pages: Option<usize>,
 ) -> Result<String, PdfError> {
+    render_pdf_pages_svg_with_password_json(bytes, max_pages, None)
+}
+
+/// Render up to `max_pages` (default 16, clamped to `1..=64`) PDF pages (with an optional password) as JSON.
+pub fn render_pdf_pages_svg_with_password_json(
+    bytes: &[u8],
+    max_pages: Option<usize>,
+    password: Option<&str>,
+) -> Result<String, PdfError> {
     let limit = max_pages.unwrap_or(16).clamp(1, 64);
-    let pages = render_pdf_pages_svg(bytes, limit)?;
+    let pages = match password {
+        Some(pw) => render_pdf_pages_svg_with_password(bytes, limit, pw)?,
+        None => render_pdf_pages_svg(bytes, limit)?,
+    };
     serialize_json(&pages)
 }
 
@@ -101,9 +138,24 @@ pub fn render_pdf_pages_html_str(
     bytes: &[u8],
     max_pages: Option<usize>,
 ) -> Result<String, PdfError> {
+    render_pdf_pages_html_with_password_str(bytes, max_pages, None)
+}
+
+/// Render up to `max_pages` (default 16, clamped to `1..=64`) PDF pages (with an optional password)
+/// into a Strict-CSP-safe HTML fragment.
+pub fn render_pdf_pages_html_with_password_str(
+    bytes: &[u8],
+    max_pages: Option<usize>,
+    password: Option<&str>,
+) -> Result<String, PdfError> {
     let limit = max_pages.unwrap_or(16).clamp(1, 64);
-    let info = inspect_pdf(bytes)?;
-    let pages = render_pdf_pages_svg(bytes, limit)?;
+    let (info, pages) = match password {
+        Some(pw) => (
+            inspect_pdf_with_password(bytes, pw)?,
+            render_pdf_pages_svg_with_password(bytes, limit, pw)?,
+        ),
+        None => (inspect_pdf(bytes)?, render_pdf_pages_svg(bytes, limit)?),
+    };
     Ok(render_pdf_pages_html(&info, &pages))
 }
 

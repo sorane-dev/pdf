@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Clean-room, `#![forbid(unsafe_code)]`, pure-Rust PDF stack:
-//! bounded metadata & embedded file inspection, Strict-CSP-safe PDF-to-SVG rendering
-//! (CFF 1.0 glyphs, CCITT Group 4 fax, Adobe-Japan1 CMap, vertical writing),
+//! Clean-room, `#![forbid(unsafe_code)]`, pure-Rust PDF 1.4–2.0 stack:
+//! bounded metadata, XMP / PDF/A conformance, Tagged PDF structure tree & reading-order text,
+//! AES-128/AES-256 / RC4 decryption, embedded file inspection, Strict-CSP-safe PDF-to-SVG rendering
+//! (CFF 1.0, OpenType CFF2 / Variable Fonts, TrueType, Type 1, Type 3, JPEG2000 `JPXDecode`,
+//! `JBIG2Decode`, CCITT Group 4, Adobe-Japan1 CMap, vertical writing, PDF 1.4 transparency groups,
+//! Shading Types 1–7, Tiling/Shading Patterns, `/Link` overlays, and AcroForm widgets),
 //! static PDF security auditing, PDF Content Disarm & Reconstruction (CDR),
-//! and optional PAdES signature & RFC 3161 document timestamp verification (`pades` feature).
+//! and optional PAdES signature & RFC 3161 document timestamp signing/verification (`pades` feature).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]

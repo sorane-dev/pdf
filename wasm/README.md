@@ -1,9 +1,9 @@
 # `@sorane/pdf`
 
-Clean-room, `#![forbid(unsafe_code)]`, pure-Rust PDF stack compiled to WebAssembly (`wasm32-unknown-unknown`):
+Clean-room, `#![forbid(unsafe_code)]`, pure-Rust PDF 1.4–2.0 stack compiled to WebAssembly (`wasm32-unknown-unknown`):
 
-- **Inspect**: PDF metadata, XMP, text extraction, and embedded file discovery (`inspectPdf`).
-- **Render**: Strict-CSP-safe PDF-to-SVG & HTML rendering (CFF 1.0 glyphs, CCITT Group 4 fax, Adobe-Japan1 CMap, vertical writing, Axial/Radial Shading gradients, indexed raster images, and `/AP` annotations) (`renderPdfPageSvg`, `renderPdfPagesSvg`, `renderPdfPagesHtml`).
+- **Inspect**: PDF metadata, PDF/A-1/2/3/4 XMP conformance, Tagged PDF `/StructTreeRoot` & MCID reading-order text, `/PageLabels`, `/Outlines`, `/OutputIntents`, embedded file discovery, and automatic/explicit RC4 & AES-128/256 decryption (`inspectPdf`).
+- **Render**: Strict-CSP-safe PDF-to-SVG & HTML rendering — CFF 1.0, OpenType CFF2 / Variable Fonts, TrueType, Type 1, Type 3, JPEG2000 (`JPXDecode`), `JBIG2Decode`, CCITT Group 4 fax, Adobe-Japan1 CMap, vertical writing, PDF 1.4 transparency groups, Shading Types 1–7, Tiling/Shading Patterns, `/Link` overlays, `/AP` annotations, and AcroForm widgets (`renderPdfPageSvg`, `renderPdfPagesSvg`, `renderPdfPagesHtml`).
 - **Audit & CDR**: Static security audit for `/JavaScript`, active actions, `/XFA`, external URIs, embedded files, and PDF Shadow Attacks (`auditPdfSecurity`), plus Content Disarm & Reconstruction (`disarmPdfJson`, `disarmPdfBytes`).
 - **PDF/A-3 Hybrid**: Incremental `/AF` Associated Files and uncompressed `/Metadata` XMP embedding (`embedPdfAttachment`, `embedPdfXmp`, `embedPdfA3Hybrid`).
 - **PAdES B-B / B-T / B-LT / B-LTA (`full` variant)**:
@@ -15,6 +15,18 @@ Clean-room, `#![forbid(unsafe_code)]`, pure-Rust PDF stack compiled to WebAssemb
 
 - **`full` (default)**: Includes PAdES verification & signing (`pades`) and bundled Japanese public-document CA trust presets (`jp-trust-anchors`).
 - **`compact`**: Inspect, Strict-CSP SVG/HTML rendering, security audit, CDR, and PDF/A-3 embedding without crypto/X.509 dependencies.
+
+## Quick Example (Inspecting & Rendering Encrypted / Tagged PDFs)
+
+```js
+import { inspectPdf, renderPdfPageSvg } from "@sorane/pdf";
+
+const info = await inspectPdf(pdfBytes, { password: "optional-user-password" });
+console.log(info.pdfa_conformance?.label, info.is_tagged, info.page_labels);
+
+// Render page 1 as Strict-CSP-safe SVG (zero inline style= attributes)
+const svg = await renderPdfPageSvg(pdfBytes, 1, { password: "optional-user-password" });
+```
 
 ## Quick Example (Browser WebCrypto PAdES Signing)
 

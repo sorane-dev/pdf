@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to `sorane-pdf` (and `@sorane/pdf`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-12-29
+
+### Added
+
+#### ISO PDF/A & PDF 1.4–2.0 Inspection & Decryption
+- Automatic empty-password decryption for owner-restricted PDFs and explicit password APIs (`inspect_pdf_with_password`, `render_pdf_page_svg_with_password`, `render_pdf_pages_svg_with_password`) supporting RC4 (`V=1`/`V=2`), AES-128 (`V=4` / `AESV2`), legacy `R=5`, and PDF 2.0 AES-256 (`V=5` / `R=6` / `AESV3`), with `PdfInspection.decrypted`.
+- Pure-Rust XMP metadata & ISO 19005 PDF/A-1/2/3/4 conformance extraction (`PdfAConformance`) and PDF/A-4 XMP-only document metadata fallback.
+- Tagged PDF `/StructTreeRoot` parsing (`PdfStructureNode`, `/RoleMap`, `/Alt`, `/ActualText`, `/Lang`, `/Pg`, PDF 2.0 `/NS` namespaces) and MCID-based logical reading-order text reconstruction with `Artifact` exclusion and `Figure /Alt` inclusion (`PdfInspection.is_tagged`, `structure_tree`).
+- `/Catalog /PageLabels` number-tree parsing (`PdfInspection.page_labels`), `/Catalog /Outlines` bookmarks (`PdfOutlineItem`), and document + PDF 2.0 per-page `/OutputIntents` (`PdfInspection.output_intents`).
+- PDF 2.0 UTF-8 BOM (`0xEF 0xBB 0xBF`) text string decoding alongside UTF-16BE/LE and PDFDocEncoding.
+
+#### Strict-CSP-Safe PDF-to-SVG & HTML Renderer
+- **Fonts**: TrueType (`glyf`/`loca` simple & composite outlines), OpenType `CFF` & `CFF2` / Variable Fonts (`ItemVariationStore` default instance with `vsindex`/`blend` + `hmtx` advance widths), legacy Adobe Type 1 (`/FontFile` PFB/PFA `eexec` + CharString VM + Flex + `seac`), Type 3 (`/CharProcs`, `d0`/`d1`), and vertical writing fallback (`writing-mode="tb"`, vertical `TJ` run splitting).
+- **Images & Color Spaces**: Pure-Rust JPEG2000 (`JPXDecode` via `hayro-jpeg2000`), `JBIG2Decode` (via `hayro-jbig2`), `ICCBased`, `CalGray`, `CalRGB`, `Lab`, `Separation`, `DeviceN`, `/SMask` + `/Matte` un-preblending, chained image filters, and inline images (`BI`/`ID`/`EI`).
+- **Transparency, Shadings, Patterns & OCG**: PDF 1.4 Transparency Groups (`/Group /S /Transparency /I`), ExtGState `/SMask` (`/S /Alpha`, `/BC`, `/TR` `<feComponentTransfer>`), PDF 2.0 ExtGState keys (`/OP`, `/op`, `/OPM`, `/UseBlackPtComp`), Function & Mesh Shadings (Types 1, 4, 5, 6, 7 rasterized into Strict-CSP inline PNGs), enhanced Tiling Patterns (`/PatternType 1` with `BBox` clipping) & Shading Patterns (`/PatternType 2` with mesh/function shadings and `/ExtGState`), and Optional Content Groups (`/OCProperties`).
+- **Annotations & AcroForm**: Interactive `/Link` SVG `<a>` overlays (internal `#pdf-page-N` and strict `https:`/`http:`/`mailto:` allowlist), `/AP /N` `/AcroForm /DR` & page `/Resources` fallback, `/F` `Hidden`/`NoView` flag filtering, and synthesized rendering for `/AP`-less annotations (`/Highlight`, `/Underline`, `/StrikeOut`, `/Square`, `/Circle`, `/FreeText`) and AcroForm `/Widget` fields (`/Tx` multiline/password, `/Btn` radio/checkbox/pushbutton, `/Ch` combo/listbox, `/MK`, `/DA`, `/Q`).
+
+#### CLI & `@sorane/pdf` WebAssembly
+- Added `--password <pw>` option and enriched metadata summary output to `sorane-pdf inspect` and `sorane-pdf render`.
+- Added password-aware Wasm exports (`inspect_pdf_with_password_json`, `render_pdf_page_svg_with_password`, `render_pdf_pages_svg_with_password_json`, `render_pdf_pages_html_with_password`), `options.password` support in `wasm/loader.mjs`, and strongly-typed `PdfInspection` / `PdfStructureNode` / `PdfRenderedPage` TypeScript declarations in `wasm/loader.d.mts`.
+
+## [0.1.0] - 2026-12-28
+
+### Added
+- Initial standalone `sorane-pdf` crate, `sorane-pdf` CLI, and `@sorane/pdf` WebAssembly package (`full` and `compact` variants): bounded PDF inspection, Strict-CSP SVG/HTML rendering (CFF 1.0, CCITT Group 4, Adobe-Japan1 CMap, Axial/Radial shadings, Indexed images), static security auditing, CDR disarming, PDF/A-3 hybrid `/AF` + XMP embedding, and PAdES-B-B/T/LT/LTA signing & verification.
