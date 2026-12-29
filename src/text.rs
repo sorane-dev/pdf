@@ -8,20 +8,24 @@ use std::collections::BTreeMap;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, content::Content};
 
-use super::cmap::FontTextDecoder;
+use super::{cmap::FontTextDecoder, util::decode_pdf_text_string};
 
 const MAX_PAGE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CMAP_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OPS_PER_PAGE: usize = 150_000;
 const MAX_FORM_DEPTH: usize = 8;
 
-/// Extract bounded Unicode text from a single PDF page.
-pub(crate) fn extract_page_text(doc: &Document, page_id: ObjectId, max_chars: usize) -> String {
+/// Extract bounded Unicode text AND per-MCID Tagged PDF text runs from a single PDF page.
+pub(crate) fn extract_page_text_and_mcids(
+    doc: &Document,
+    page_id: ObjectId,
+    max_chars: usize,
+) -> (String, BTreeMap<i64, String>) {
     if max_chars == 0 {
-        return String::new();
+        return (String::new(), BTreeMap::new());
     }
     let Ok(content_bytes) = doc.get_page_content_with_limit(page_id, MAX_PAGE_CONTENT_BYTES) else {
-        return String::new();
+        return (String::new(), BTreeMap::new());
     };
     let page_resources = resolve_page_resources(doc, page_id);
     let page_fonts = build_font_decoders(doc, page_resources);
@@ -29,6 +33,7 @@ pub(crate) fn extract_page_text(doc: &Document, page_id: ObjectId, max_chars: us
     let mut extractor = TextExtractor {
         doc,
         out: String::new(),
+        mcid_texts: BTreeMap::new(),
         chars_written: 0,
         max_chars,
         ops_executed: 0,
@@ -46,11 +51,12 @@ pub(crate) fn extract_page_text(doc: &Document, page_id: ObjectId, max_chars: us
         prev_y: 0.0,
         prev_vertical: false,
         actual_text_depth: 0,
-        mc_actual_text_stack: Vec::new(),
+        artifact_depth: 0,
+        mc_stack: Vec::new(),
     };
 
     extractor.run_stream(&content_bytes, page_resources, &page_fonts, 0);
-    extractor.out
+    (extractor.out, extractor.mcid_texts)
 }
 
 struct SavedState {
@@ -59,9 +65,17 @@ struct SavedState {
     text_leading: f64,
 }
 
+#[derive(Clone, Copy)]
+struct McFrame {
+    actual_text: bool,
+    artifact: bool,
+    mcid: Option<i64>,
+}
+
 struct TextExtractor<'a> {
     doc: &'a Document,
     out: String,
+    mcid_texts: BTreeMap<i64, String>,
     chars_written: usize,
     max_chars: usize,
     ops_executed: usize,
@@ -79,7 +93,8 @@ struct TextExtractor<'a> {
     prev_y: f64,
     prev_vertical: bool,
     actual_text_depth: usize,
-    mc_actual_text_stack: Vec<bool>,
+    artifact_depth: usize,
+    mc_stack: Vec<McFrame>,
 }
 
 impl<'a> TextExtractor<'a> {
@@ -233,10 +248,31 @@ impl<'a> TextExtractor<'a> {
                     }
                 }
                 "BMC" => {
-                    self.mc_actual_text_stack.push(false);
+                    let is_artifact = op
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .is_some_and(|n| n == b"Artifact");
+                    if is_artifact {
+                        self.artifact_depth += 1;
+                    }
+                    self.mc_stack.push(McFrame {
+                        actual_text: false,
+                        artifact: is_artifact,
+                        mcid: None,
+                    });
                 }
                 "BDC" => {
+                    let is_artifact = op
+                        .operands
+                        .first()
+                        .and_then(|o| o.as_name().ok())
+                        .is_some_and(|n| n == b"Artifact");
+                    if is_artifact {
+                        self.artifact_depth += 1;
+                    }
                     let mut pushed_actual = false;
+                    let mut mcid: Option<i64> = None;
                     if let Some(prop_arg) = op.operands.get(1) {
                         let prop_dict = match prop_arg {
                             Object::Dictionary(d) => Some(d),
@@ -254,34 +290,61 @@ impl<'a> TextExtractor<'a> {
                                 }),
                             _ => None,
                         };
-                        if let Some(d) = prop_dict
-                            && let Ok(at_obj) = d.get_deref(b"ActualText", self.doc)
-                            && let Ok(actual) = lopdf::decode_text_string(at_obj)
-                            && !actual.is_empty()
-                        {
-                            if self.actual_text_depth == 0 {
-                                let is_vert = fonts
-                                    .get(&self.cur_font_key)
-                                    .is_some_and(|dec| dec.is_vertical);
-                                self.apply_position_separator(is_vert);
-                                self.append_bounded(&actual);
-                                self.prev_x = self.tx;
-                                self.prev_y = self.ty;
-                                self.prev_vertical = is_vert;
-                                self.has_prev_pos = true;
+                        if let Some(d) = prop_dict {
+                            if let Ok(id) = d.get_deref(b"MCID", self.doc).and_then(Object::as_i64)
+                            {
+                                mcid = Some(id);
                             }
-                            self.actual_text_depth += 1;
-                            pushed_actual = true;
+                            if let Ok(at_obj) = d.get_deref(b"ActualText", self.doc)
+                                && let Some(actual) = decode_pdf_text_string(at_obj)
+                                && !actual.is_empty()
+                            {
+                                self.mc_stack.push(McFrame {
+                                    actual_text: true,
+                                    artifact: is_artifact,
+                                    mcid,
+                                });
+                                if self.actual_text_depth == 0 {
+                                    let is_vert = fonts
+                                        .get(&self.cur_font_key)
+                                        .is_some_and(|dec| dec.is_vertical);
+                                    self.apply_position_separator(is_vert);
+                                    self.append_bounded(&actual);
+                                    self.prev_x = self.tx;
+                                    self.prev_y = self.ty;
+                                    self.prev_vertical = is_vert;
+                                    self.has_prev_pos = true;
+                                }
+                                self.actual_text_depth += 1;
+                                pushed_actual = true;
+                            }
                         }
                     }
-                    self.mc_actual_text_stack.push(pushed_actual);
+                    if !pushed_actual {
+                        self.mc_stack.push(McFrame {
+                            actual_text: false,
+                            artifact: is_artifact,
+                            mcid,
+                        });
+                    }
                 }
-                "EMC" if self.mc_actual_text_stack.pop() == Some(true) => {
-                    self.actual_text_depth = self.actual_text_depth.saturating_sub(1);
+                "EMC" => {
+                    if let Some(frame) = self.mc_stack.pop() {
+                        if frame.actual_text {
+                            self.actual_text_depth = self.actual_text_depth.saturating_sub(1);
+                        }
+                        if frame.artifact {
+                            self.artifact_depth = self.artifact_depth.saturating_sub(1);
+                        }
+                    }
                 }
                 _ => {}
             }
         }
+    }
+
+    fn current_mcid(&self) -> Option<i64> {
+        self.mc_stack.iter().rev().find_map(|f| f.mcid)
     }
 
     fn emit_text_run(&mut self, bytes: &[u8], fonts: &BTreeMap<Vec<u8>, FontTextDecoder<'a>>) {
@@ -377,9 +440,20 @@ impl<'a> TextExtractor<'a> {
         if remaining == 0 {
             return;
         }
+        let active_mcid = if self.artifact_depth == 0 {
+            self.current_mcid()
+        } else {
+            None
+        };
         for ch in s.chars().take(remaining) {
             self.out.push(ch);
             self.chars_written += 1;
+            if let Some(mcid) = active_mcid {
+                let entry = self.mcid_texts.entry(mcid).or_default();
+                if entry.len() < 32_768 {
+                    entry.push(ch);
+                }
+            }
         }
     }
 

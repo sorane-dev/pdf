@@ -25,9 +25,11 @@ use super::{
         PdfColorSpace, PdfFunction, cmyk_to_srgb, color_space_from_icc_bytes, resolve_color_space,
         resolve_default_device_cs, unit_to_u8,
     },
+    shading::rasterize_mesh_or_function_shading,
     ttf::{TtfFont, extract_opentype_cff},
+    type1::Type1Font,
 };
-use crate::util::escape_xml;
+use crate::util::{decode_pdf_text_string, escape_xml};
 
 const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
@@ -41,10 +43,11 @@ const MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE: u32 = 1600;
 const MAX_ANNOTS_PER_PAGE: usize = 512;
 
 /// Parsed embedded font program supporting CFF 1.0 (`/FontFile3`), TrueType (`/FontFile2`),
-/// and OpenType (`/FontFile3 /OpenType` with either `CFF ` or `glyf` outlines).
+/// OpenType (`/FontFile3 /OpenType`), and Adobe Type 1 (`/FontFile` PFB/PFA).
 enum EmbeddedFont<'a> {
     Cff(Box<CffFont<'a>>),
     Ttf(TtfFont<'a>),
+    Type1(Box<Type1Font>),
 }
 
 /// A single PDF page rendered to Strict-CSP-safe vector SVG.
@@ -133,6 +136,14 @@ struct GraphicsState {
     stroke_alpha: f64,
     blend_mode: Option<&'static str>,
     smask_id: Option<String>,
+    #[allow(dead_code)]
+    overprint_fill: bool,
+    #[allow(dead_code)]
+    overprint_stroke: bool,
+    #[allow(dead_code)]
+    overprint_mode: i64,
+    #[allow(dead_code)]
+    black_pt_comp: bool,
     font_key: Vec<u8>,
     font_size: f64,
     char_spacing: f64,
@@ -165,6 +176,10 @@ impl Default for GraphicsState {
             stroke_alpha: 1.0,
             blend_mode: None,
             smask_id: None,
+            overprint_fill: false,
+            overprint_stroke: false,
+            overprint_mode: 0,
+            black_pt_comp: false,
             font_key: Vec::new(),
             font_size: 12.0,
             char_spacing: 0.0,
@@ -178,6 +193,13 @@ impl Default for GraphicsState {
     }
 }
 
+/// Parsed Type 3 font (`/Subtype /Type3`, ISO 32000-1 §9.6.5) glyph procedure dictionary.
+struct Type3FontInfo<'a> {
+    font_matrix: Mat,
+    char_procs: BTreeMap<String, ObjectId>,
+    resources: Option<&'a Dictionary>,
+}
+
 struct FontInfo<'a> {
     decoder: FontTextDecoder<'a>,
     css_family: &'static str,
@@ -188,6 +210,8 @@ struct FontInfo<'a> {
     is_identity_cid: bool,
     embedded_font_id: Option<ObjectId>,
     cid_to_gid_map: Option<Vec<u16>>,
+    encoding_names: BTreeMap<u8, String>,
+    type3: Option<Type3FontInfo<'a>>,
     has_explicit_widths: bool,
     default_w0: f64,
     w0: BTreeMap<u16, f64>,
@@ -459,6 +483,7 @@ struct PageRenderer<'a, 'c> {
     pending_clip_rule: Option<&'static str>,
     oc_hidden_depth: usize,
     mc_oc_stack: Vec<bool>,
+    last_t3_wx: Option<f64>,
 }
 
 impl<'a, 'c> PageRenderer<'a, 'c> {
@@ -496,6 +521,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             pending_clip_rule: None,
             oc_hidden_depth: 0,
             mc_oc_stack: Vec::new(),
+            last_t3_wx: None,
         }
     }
 
@@ -938,9 +964,14 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     self.text_line_mat = self.text_line_mat.mul(Mat([1.0, 0.0, 0.0, 1.0, 0.0, ty]));
                     self.text_mat = self.text_line_mat;
                 }
+                "d0" | "d1" => {
+                    if let Some(wx) = arg_f64(args, 0) {
+                        self.last_t3_wx = Some(wx);
+                    }
+                }
                 "Tj" => {
                     if let Some(Object::String(bytes, _)) = args.first() {
-                        self.draw_text_bytes(bytes, fonts);
+                        self.draw_text_bytes(bytes, fonts, resources, depth);
                     }
                 }
                 "'" => {
@@ -948,7 +979,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     self.text_line_mat = self.text_line_mat.mul(Mat([1.0, 0.0, 0.0, 1.0, 0.0, ty]));
                     self.text_mat = self.text_line_mat;
                     if let Some(Object::String(bytes, _)) = args.first() {
-                        self.draw_text_bytes(bytes, fonts);
+                        self.draw_text_bytes(bytes, fonts, resources, depth);
                     }
                 }
                 "\"" => {
@@ -962,12 +993,12 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     self.text_line_mat = self.text_line_mat.mul(Mat([1.0, 0.0, 0.0, 1.0, 0.0, ty]));
                     self.text_mat = self.text_line_mat;
                     if let Some(Object::String(bytes, _)) = args.get(2) {
-                        self.draw_text_bytes(bytes, fonts);
+                        self.draw_text_bytes(bytes, fonts, resources, depth);
                     }
                 }
                 "TJ" => {
                     if let Some(Object::Array(items)) = args.first() {
-                        self.draw_tj_array(items, fonts);
+                        self.draw_tj_array(items, fonts, resources, depth);
                     }
                 }
                 // XObject (Form or Image)
@@ -1342,12 +1373,42 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             }
         };
 
+        let state_attrs = self.paint_state_attrs();
         let Some((gid, cs)) = self.define_shading_gradient(shading_dict, resources) else {
+            let pdf_to_svg = self.geom.page_to_svg.mul(self.state.ctm).0;
+            if let Some(raster) = rasterize_mesh_or_function_shading(
+                self.doc,
+                resources,
+                shading_obj,
+                pdf_to_svg,
+                self.geom.view_width,
+                self.geom.view_height,
+            ) {
+                let png = encode_minimal_png(
+                    raster.width_px,
+                    raster.height_px,
+                    8,
+                    6,
+                    raster.width_px as usize * 4,
+                    &raster.rgba,
+                );
+                let href = format!("data:image/png;base64,{}", encode_base64(&png));
+                let opacity_attr = if (self.state.fill_alpha - 1.0).abs() > 0.005 {
+                    format!(r#" opacity="{:.3}""#, self.state.fill_alpha)
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    self.body,
+                    r#"<image x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" preserveAspectRatio="none" href="{href}"{opacity_attr}{state_attrs}/>"#,
+                    raster.x, raster.y, raster.w, raster.h
+                );
+                return;
+            }
             self.note("グラデーション塗潰し (/Shading) は簡略表示されています");
             return;
         };
 
-        let state_attrs = self.paint_state_attrs();
         let opacity_attr = if (self.state.fill_alpha - 1.0).abs() > 0.005 {
             format!(r#" fill-opacity="{:.3}""#, self.state.fill_alpha)
         } else {
@@ -1456,6 +1517,24 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         if let Ok(bm_obj) = entry.get_deref(b"BM", self.doc) {
             self.state.blend_mode = resolve_blend_mode_class(bm_obj);
         }
+        if let Ok(op_stroke) = entry.get_deref(b"OP", self.doc).and_then(Object::as_bool) {
+            self.state.overprint_stroke = op_stroke;
+            if !entry.has(b"op") {
+                self.state.overprint_fill = op_stroke;
+            }
+        }
+        if let Ok(op_fill) = entry.get_deref(b"op", self.doc).and_then(Object::as_bool) {
+            self.state.overprint_fill = op_fill;
+        }
+        if let Ok(opm) = entry.get_deref(b"OPM", self.doc).and_then(Object::as_i64) {
+            self.state.overprint_mode = opm;
+        }
+        if let Ok(bpc) = entry
+            .get_deref(b"UseBlackPtComp", self.doc)
+            .and_then(Object::as_name)
+        {
+            self.state.black_pt_comp = bpc == b"ON";
+        }
         if let Ok(smask_obj) = entry.get_deref(b"SMask", self.doc) {
             match smask_obj {
                 Object::Name(n) if n == b"None" => {
@@ -1468,10 +1547,95 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                         && let Ok(bytes) =
                             g_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
                     {
+                        let is_alpha_mask = sm_dict
+                            .get_deref(b"S", self.doc)
+                            .and_then(Object::as_name)
+                            .is_ok_and(|s| s == b"Alpha");
+
+                        // Optional /BC backdrop color for Luminosity masks (PDF 1.4 §11.6.5.2)
+                        let bc_rect = if !is_alpha_mask
+                            && let Ok(bc_arr) = sm_dict
+                                .get_deref(b"BC", self.doc)
+                                .and_then(Object::as_array)
+                        {
+                            let bc_vals: Vec<f64> = bc_arr.iter().filter_map(obj_f64).collect();
+                            let bc_rgb = if let Ok(grp_dict) = g_stream
+                                .dict
+                                .get_deref(b"Group", self.doc)
+                                .and_then(Object::as_dict)
+                                && let Ok(cs_obj) = grp_dict.get_deref(b"CS", self.doc)
+                                && let Some(cs) = resolve_color_space(self.doc, resources, cs_obj)
+                            {
+                                cs.to_rgb(&bc_vals)
+                            } else {
+                                match bc_vals.len() {
+                                    1 => {
+                                        let v = unit_to_u8(bc_vals[0]);
+                                        Some([v, v, v])
+                                    }
+                                    3 => Some([
+                                        unit_to_u8(bc_vals[0]),
+                                        unit_to_u8(bc_vals[1]),
+                                        unit_to_u8(bc_vals[2]),
+                                    ]),
+                                    4 => Some(cmyk_to_srgb(
+                                        bc_vals[0], bc_vals[1], bc_vals[2], bc_vals[3],
+                                    )),
+                                    _ => None,
+                                }
+                            };
+                            bc_rgb.map(|[r, g, b]| {
+                                format!(
+                                    r#"<rect x="0" y="0" width="{:.2}" height="{:.2}" fill="rgb({r},{g},{b})"/>"#,
+                                    self.geom.view_width, self.geom.view_height
+                                )
+                            })
+                        } else {
+                            None
+                        };
+
+                        // Optional /TR transfer function sampled into an SVG <filter> (Strict-CSP safe)
+                        let tr_filter_id = if let Ok(tr_obj) = sm_dict.get_deref(b"TR", self.doc)
+                            && !matches!(tr_obj, Object::Name(n) if n == b"Identity")
+                            && let Some(tr_fn) = PdfFunction::parse(self.doc, tr_obj, 0)
+                        {
+                            let mut table = String::new();
+                            for step in 0..=16 {
+                                let t = f64::from(step) / 16.0;
+                                let v = tr_fn
+                                    .eval(&[t])
+                                    .and_then(|o| o.first().copied())
+                                    .unwrap_or(t)
+                                    .clamp(0.0, 1.0);
+                                if step > 0 {
+                                    table.push(' ');
+                                }
+                                let _ = write!(table, "{v:.4}");
+                            }
+                            self.mask_seq += 1;
+                            let fid = format!("tr{}", self.mask_seq);
+                            if is_alpha_mask {
+                                let _ = writeln!(
+                                    self.defs,
+                                    r#"<filter id="{fid}"><feComponentTransfer><feFuncA type="table" tableValues="{table}"/></feComponentTransfer></filter>"#
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    self.defs,
+                                    r#"<filter id="{fid}"><feComponentTransfer><feFuncR type="table" tableValues="{table}"/><feFuncG type="table" tableValues="{table}"/><feFuncB type="table" tableValues="{table}"/></feComponentTransfer></filter>"#
+                                );
+                            }
+                            Some(fid)
+                        } else {
+                            None
+                        };
+
                         let saved_body = std::mem::take(&mut self.body);
                         let saved_state = self.state.clone();
                         self.state.smask_id = None;
                         self.state.blend_mode = None;
+                        self.state.fill_alpha = 1.0;
+                        self.state.stroke_alpha = 1.0;
                         if let Ok(mat_arr) = g_stream
                             .dict
                             .get_deref(b"Matrix", self.doc)
@@ -1497,12 +1661,24 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                         }
                         let mask_body = std::mem::replace(&mut self.body, saved_body);
                         self.state = saved_state;
-                        if !mask_body.trim().is_empty() {
+                        if !mask_body.trim().is_empty() || bc_rect.is_some() {
                             self.mask_seq += 1;
                             let mid = format!("sm{}", self.mask_seq);
+                            let type_attrs = if is_alpha_mask {
+                                r#" mask-type="alpha" class="mask-alpha""#
+                            } else {
+                                ""
+                            };
+                            let inner_content =
+                                format!("{}{mask_body}", bc_rect.as_deref().unwrap_or(""));
+                            let wrapped = if let Some(fid) = tr_filter_id {
+                                format!(r#"<g filter="url(#{fid})">{inner_content}</g>"#)
+                            } else {
+                                inner_content
+                            };
                             let _ = writeln!(
                                 self.defs,
-                                r#"<mask id="{mid}" maskUnits="userSpaceOnUse" x="0" y="0" width="{:.2}" height="{:.2}">{mask_body}</mask>"#,
+                                r#"<mask id="{mid}" maskUnits="userSpaceOnUse" x="0" y="0" width="{:.2}" height="{:.2}"{type_attrs}>{wrapped}</mask>"#,
                                 self.geom.view_width, self.geom.view_height
                             );
                             self.state.smask_id = Some(mid);
@@ -1633,8 +1809,42 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         self.state.clip_id = Some(cid);
     }
 
-    fn draw_tj_array(&mut self, items: &[Object], fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>) {
+    fn draw_tj_array(
+        &mut self,
+        items: &[Object],
+        fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>,
+        resources: Option<&'a Dictionary>,
+        depth: usize,
+    ) {
         let font = fonts.get(&self.state.font_key);
+        if let Some(f) = font
+            && let Some(ref t3) = f.type3
+            && depth < MAX_FORM_DEPTH
+        {
+            let h_scale = self.state.horiz_scale / 100.0;
+            let font_sz = self.state.font_size;
+            for item in items {
+                match item {
+                    Object::String(bytes, _) => {
+                        self.draw_type3_text_run(bytes, f, t3, resources, depth);
+                    }
+                    Object::Integer(n) => {
+                        let shift = -(*n as f64) / 1000.0 * font_sz;
+                        self.text_mat =
+                            self.text_mat
+                                .mul(Mat([1.0, 0.0, 0.0, 1.0, shift * h_scale, 0.0]));
+                    }
+                    Object::Real(n) => {
+                        let shift = -(*n) / 1000.0 * font_sz;
+                        self.text_mat =
+                            self.text_mat
+                                .mul(Mat([1.0, 0.0, 0.0, 1.0, shift * h_scale, 0.0]));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         if let Some(f) = font
             && let Some(font_id) = f.embedded_font_id
             && self.embedded_fonts.contains_key(&font_id)
@@ -1758,8 +1968,21 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         }
     }
 
-    fn draw_text_bytes(&mut self, bytes: &[u8], fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>) {
+    fn draw_text_bytes(
+        &mut self,
+        bytes: &[u8],
+        fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>,
+        resources: Option<&'a Dictionary>,
+        depth: usize,
+    ) {
         let font = fonts.get(&self.state.font_key);
+        if let Some(f) = font
+            && let Some(ref t3) = f.type3
+            && depth < MAX_FORM_DEPTH
+        {
+            self.draw_type3_text_run(bytes, f, t3, resources, depth);
+            return;
+        }
         if let Some(f) = font
             && let Some(font_id) = f.embedded_font_id
             && self.embedded_fonts.contains_key(&font_id)
@@ -1792,6 +2015,94 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             self.text_mat = self.text_mat.mul(Mat([1.0, 0.0, 0.0, 1.0, 0.0, -adv]));
         } else {
             self.text_mat = self.text_mat.mul(Mat([1.0, 0.0, 0.0, 1.0, adv, 0.0]));
+        }
+    }
+
+    /// Execute Type 3 `/CharProcs` content streams for each character code (ISO 32000-1 §9.6.5).
+    fn draw_type3_text_run(
+        &mut self,
+        bytes: &[u8],
+        font: &FontInfo<'a>,
+        t3: &Type3FontInfo<'a>,
+        resources: Option<&'a Dictionary>,
+        depth: usize,
+    ) {
+        if self.oc_hidden_depth > 0 {
+            return;
+        }
+        let start_tm = self.text_mat;
+        let h_scale = self.state.horiz_scale / 100.0;
+        let font_sz = self.state.font_size;
+        let t3_res = t3.resources.or(resources);
+        let t3_fonts = build_font_map(self.doc, t3_res);
+        let scale_x = t3.font_matrix.0[0].abs().max(1e-6);
+
+        for &b in bytes {
+            if self.body.len() >= MAX_SVG_BYTES {
+                break;
+            }
+            let glyph_name = font.encoding_names.get(&b).map(String::as_str).or_else(|| {
+                if b.is_ascii_graphic() {
+                    std::str::from_utf8(std::slice::from_ref(&b)).ok()
+                } else {
+                    None
+                }
+            });
+            self.last_t3_wx = None;
+            if let Some(name) = glyph_name
+                && let Some(&proc_id) = t3.char_procs.get(name)
+                && let Ok(proc_stream) = self.doc.get_object(proc_id).and_then(Object::as_stream)
+                && let Ok(proc_bytes) =
+                    proc_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
+            {
+                let saved_state = self.state.clone();
+                let saved_in_text = self.in_text;
+                let saved_tm = self.text_mat;
+                let saved_tlm = self.text_line_mat;
+
+                let glyph_ctm = self
+                    .state
+                    .ctm
+                    .mul(self.text_mat)
+                    .mul(Mat([
+                        font_sz * h_scale,
+                        0.0,
+                        0.0,
+                        font_sz,
+                        0.0,
+                        self.state.text_rise,
+                    ]))
+                    .mul(t3.font_matrix);
+                self.state.ctm = glyph_ctm;
+                self.in_text = false;
+                self.run_stream(&proc_bytes, t3_res, &t3_fonts, depth + 1);
+
+                self.state = saved_state;
+                self.in_text = saved_in_text;
+                self.text_mat = saved_tm;
+                self.text_line_mat = saved_tlm;
+            }
+
+            let w_glyph = font
+                .w0
+                .get(&u16::from(b))
+                .copied()
+                .or(self.last_t3_wx)
+                .unwrap_or(font.default_w0);
+            let ws = if b == 32 {
+                self.state.word_spacing
+            } else {
+                0.0
+            };
+            let adv = (w_glyph * scale_x * font_sz + self.state.char_spacing + ws) * h_scale;
+            self.text_mat = self.text_mat.mul(Mat([1.0, 0.0, 0.0, 1.0, adv, 0.0]));
+        }
+
+        if self.state.render_mode != 3 {
+            let decoded = decode_pdf_run(bytes, Some(font));
+            if !decoded.trim().is_empty() {
+                self.emit_svg_text(&decoded, start_tm, Some(font), true);
+            }
         }
     }
 
@@ -1861,6 +2172,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     let rendered = match embedded {
                         EmbeddedFont::Cff(cff) => cff.render_gid(gid).map(|g| (g.path_d, g.width)),
                         EmbeddedFont::Ttf(ttf) => ttf.render_gid(gid).map(|g| (g.path_d, g.width)),
+                        EmbeddedFont::Type1(t1) => {
+                            t1.render_gid(gid).map(|g| (g.path_d, Some(g.width)))
+                        }
                     };
                     if let Some((path_d, width)) = rendered {
                         glyph_width = width;
@@ -2076,6 +2390,26 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         match subtype {
             Some(b"Form") => {
                 let saved = self.state.clone();
+                let group_dict = stream
+                    .dict
+                    .get_deref(b"Group", self.doc)
+                    .and_then(Object::as_dict)
+                    .ok();
+                let is_transparency_group = group_dict
+                    .and_then(|g| g.get_deref(b"S", self.doc).and_then(Object::as_name).ok())
+                    .is_some_and(|s| s == b"Transparency");
+                let is_isolated = group_dict
+                    .and_then(|g| g.get_deref(b"I", self.doc).and_then(Object::as_bool).ok())
+                    .unwrap_or(false);
+
+                let outer_alpha = self.state.fill_alpha;
+                let outer_blend = self.state.blend_mode;
+                let outer_smask = self.state.smask_id.clone();
+                let wrap_group = is_transparency_group
+                    || outer_alpha < 0.999
+                    || outer_blend.is_some()
+                    || outer_smask.is_some();
+
                 if let Ok(mat_arr) = stream
                     .dict
                     .get_deref(b"Matrix", self.doc)
@@ -2099,6 +2433,24 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 {
                     self.push_clip_rect(bx0, by0, bx1, by1);
                 }
+                let group_clip = if wrap_group {
+                    self.state.clip_id.take()
+                } else {
+                    None
+                };
+                if wrap_group {
+                    // Render group contents cleanly into group space; apply outer opacity/blend/mask once.
+                    self.state.fill_alpha = 1.0;
+                    self.state.stroke_alpha = 1.0;
+                    self.state.blend_mode = None;
+                    self.state.smask_id = None;
+                }
+                let saved_body = if wrap_group {
+                    Some(std::mem::take(&mut self.body))
+                } else {
+                    None
+                };
+
                 let own_res = stream
                     .dict
                     .get_deref(b"Resources", self.doc)
@@ -2114,6 +2466,32 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                         self.run_stream(&bytes, form_res, &merged, depth + 1);
                     } else {
                         self.run_stream(&bytes, form_res, parent_fonts, depth + 1);
+                    }
+                }
+                if let Some(prev_body) = saved_body {
+                    let group_body = std::mem::replace(&mut self.body, prev_body);
+                    if !group_body.trim().is_empty() {
+                        let mut g_attrs = String::new();
+                        if outer_alpha < 0.999 {
+                            let _ = write!(g_attrs, r#" opacity="{outer_alpha:.3}""#);
+                        }
+                        match (is_isolated, outer_blend) {
+                            (true, Some(bm)) => {
+                                let _ = write!(g_attrs, r#" class="iso-isolate {bm}""#);
+                            }
+                            (true, None) => g_attrs.push_str(r#" class="iso-isolate""#),
+                            (false, Some(bm)) => {
+                                let _ = write!(g_attrs, r#" class="{bm}""#);
+                            }
+                            (false, None) => {}
+                        }
+                        if let Some(ref cid) = group_clip {
+                            let _ = write!(g_attrs, r#" clip-path="url(#{cid})""#);
+                        }
+                        if let Some(ref sid) = outer_smask {
+                            let _ = write!(g_attrs, r#" mask="url(#{sid})""#);
+                        }
+                        let _ = writeln!(self.body, "<g{g_attrs}>\n{group_body}</g>");
                     }
                 }
                 self.state = saved;
@@ -2210,7 +2588,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             return;
         }
 
-        self.note("一部画像形式（JBIG2/特殊色空間等）はプレースホルダ表示となります");
+        self.note("一部画像形式（未対応フィルタ/特殊色空間等）はプレースホルダ表示となります");
         let _ = writeln!(
             self.body,
             r##"<rect {geom_attrs} fill="#f1f5f9" stroke="#cbd5e1" stroke-width="0.75"{state_attrs}/>"##
@@ -2249,7 +2627,10 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
 /// Render up to `max_pages` (capped at 64) of a loaded `lopdf::Document` to standalone SVGs.
 pub(crate) fn render_document_pages_svg(doc: &Document, max_pages: usize) -> Vec<PdfRenderedPage> {
     let cap = max_pages.clamp(1, MAX_RENDER_PAGES);
-    let pages: Vec<(u32, ObjectId)> = doc.get_pages().into_iter().take(cap).collect();
+    let all_pages = doc.get_pages();
+    let page_id_to_num: BTreeMap<ObjectId, u32> =
+        all_pages.iter().map(|(&num, &id)| (id, num)).collect();
+    let pages: Vec<(u32, ObjectId)> = all_pages.into_iter().take(cap).collect();
     let page_fonts: Vec<BTreeMap<Vec<u8>, FontInfo<'_>>> = pages
         .iter()
         .map(|&(_, page_id)| build_font_map_for_page(doc, page_id))
@@ -2260,9 +2641,15 @@ pub(crate) fn render_document_pages_svg(doc: &Document, max_pages: usize) -> Vec
 
     let mut out = Vec::with_capacity(pages.len());
     for ((page_num, page_id), fonts) in pages.into_iter().zip(page_fonts.iter()) {
-        if let Some(rendered) =
-            render_page_with_cache(doc, page_num, page_id, fonts, &embedded_fonts, &ocg)
-        {
+        if let Some(rendered) = render_page_with_cache(
+            doc,
+            page_num,
+            page_id,
+            fonts,
+            &embedded_fonts,
+            &ocg,
+            &page_id_to_num,
+        ) {
             out.push(rendered);
         }
     }
@@ -2275,13 +2662,26 @@ pub(crate) fn render_single_page(
     page_num: u32,
     page_id: ObjectId,
 ) -> Option<PdfRenderedPage> {
+    let page_id_to_num: BTreeMap<ObjectId, u32> = doc
+        .get_pages()
+        .into_iter()
+        .map(|(num, id)| (id, num))
+        .collect();
     let fonts = build_font_map_for_page(doc, page_id);
     let font_list = [fonts];
     let pages = [(page_num, page_id)];
     let font_buffers = load_embedded_font_buffers_for_pages(doc, &pages, &font_list);
     let embedded_fonts = parse_embedded_fonts(&font_buffers);
     let ocg = OcgState::from_document(doc);
-    render_page_with_cache(doc, page_num, page_id, &font_list[0], &embedded_fonts, &ocg)
+    render_page_with_cache(
+        doc,
+        page_num,
+        page_id,
+        &font_list[0],
+        &embedded_fonts,
+        &ocg,
+        &page_id_to_num,
+    )
 }
 
 fn render_page_with_cache<'a, 'c>(
@@ -2291,6 +2691,7 @@ fn render_page_with_cache<'a, 'c>(
     fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>,
     embedded_fonts: &'c BTreeMap<ObjectId, EmbeddedFont<'c>>,
     ocg: &'c OcgState,
+    page_id_to_num: &BTreeMap<ObjectId, u32>,
 ) -> Option<PdfRenderedPage> {
     let geom = page_geometry(doc, page_id);
     let content_bytes = doc
@@ -2307,12 +2708,16 @@ fn render_page_with_cache<'a, 'c>(
 
     let mut renderer = PageRenderer::new(doc, embedded_fonts, ocg, geom);
     renderer.run_stream(&content_bytes, res_dict, fonts, 0);
-    renderer.render_page_annotations(page_id);
+    renderer.render_page_annotations(page_id, page_id_to_num);
     Some(renderer.finish(page_num))
 }
 
 impl<'a> PageRenderer<'a, '_> {
-    fn render_page_annotations(&mut self, page_id: ObjectId) {
+    fn render_page_annotations(
+        &mut self,
+        page_id: ObjectId,
+        page_id_to_num: &BTreeMap<ObjectId, u32>,
+    ) {
         let Ok(page_dict) = self.doc.get_dictionary(page_id) else {
             return;
         };
@@ -2373,101 +2778,445 @@ impl<'a> PageRenderer<'a, '_> {
                 continue;
             }
 
-            let Ok(ap_dict) = annot_dict
+            let subtype = annot_dict
+                .get_deref(b"Subtype", self.doc)
+                .and_then(Object::as_name)
+                .ok();
+
+            let ap_stream_opt = annot_dict
                 .get_deref(b"AP", self.doc)
                 .and_then(Object::as_dict)
-            else {
-                continue;
-            };
-            let Ok(normal_ap) = ap_dict.get_deref(b"N", self.doc) else {
-                continue;
-            };
-            let ap_stream = match normal_ap {
-                Object::Stream(s) => s,
-                Object::Dictionary(sub) => {
-                    let state_name = annot_dict
-                        .get_deref(b"AS", self.doc)
-                        .and_then(Object::as_name)
-                        .ok();
-                    let Some(name) = state_name else {
-                        continue;
-                    };
-                    let Ok(s) = sub.get_deref(name, self.doc).and_then(Object::as_stream) else {
-                        continue;
-                    };
-                    s
+                .ok()
+                .and_then(|ap_dict| ap_dict.get_deref(b"N", self.doc).ok())
+                .and_then(|normal_ap| match normal_ap {
+                    Object::Stream(s) => Some(s),
+                    Object::Dictionary(sub) => {
+                        let name = annot_dict
+                            .get_deref(b"AS", self.doc)
+                            .and_then(Object::as_name)
+                            .ok()?;
+                        sub.get_deref(name, self.doc)
+                            .and_then(Object::as_stream)
+                            .ok()
+                    }
+                    _ => None,
+                });
+
+            if let Some(ap_stream) = ap_stream_opt {
+                let (bx0, by0, bx1, by1) = ap_stream
+                    .dict
+                    .get_deref(b"BBox", self.doc)
+                    .and_then(Object::as_array)
+                    .ok()
+                    .filter(|a| a.len() == 4)
+                    .and_then(|a| {
+                        Some((
+                            obj_f64(&a[0])?,
+                            obj_f64(&a[1])?,
+                            obj_f64(&a[2])?,
+                            obj_f64(&a[3])?,
+                        ))
+                    })
+                    .unwrap_or((0.0, 0.0, rect_w, rect_h));
+                let ap_matrix = ap_stream
+                    .dict
+                    .get_deref(b"Matrix", self.doc)
+                    .and_then(Object::as_array)
+                    .ok()
+                    .and_then(|arr| operands_mat(arr))
+                    .unwrap_or_else(Mat::identity);
+
+                // ISO 32000-1 §12.5.5: transform /BBox by /Matrix first, then map the transformed
+                // bounding box into the annotation /Rect.
+                let corners = [
+                    ap_matrix.apply(bx0, by0),
+                    ap_matrix.apply(bx1, by0),
+                    ap_matrix.apply(bx1, by1),
+                    ap_matrix.apply(bx0, by1),
+                ];
+                let mut tx_min = f64::INFINITY;
+                let mut tx_max = f64::NEG_INFINITY;
+                let mut ty_min = f64::INFINITY;
+                let mut ty_max = f64::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    tx_min = tx_min.min(cx);
+                    tx_max = tx_max.max(cx);
+                    ty_min = ty_min.min(cy);
+                    ty_max = ty_max.max(cy);
                 }
-                _ => continue,
-            };
+                let tbw = (tx_max - tx_min).abs().max(1e-4);
+                let tbh = (ty_max - ty_min).abs().max(1e-4);
+                let sx = rect_w / tbw;
+                let sy = rect_h / tbh;
+                let x_min = rx0.min(rx1);
+                let y_min = ry0.min(ry1);
+                let x_max = rx0.max(rx1);
+                let y_max = ry0.max(ry1);
 
-            let (bx0, by0, bx1, by1) = ap_stream
-                .dict
-                .get_deref(b"BBox", self.doc)
-                .and_then(Object::as_array)
-                .ok()
-                .filter(|a| a.len() == 4)
-                .and_then(|a| {
-                    Some((
-                        obj_f64(&a[0])?,
-                        obj_f64(&a[1])?,
-                        obj_f64(&a[2])?,
-                        obj_f64(&a[3])?,
-                    ))
-                })
-                .unwrap_or((0.0, 0.0, rect_w, rect_h));
-            let ap_matrix = ap_stream
-                .dict
-                .get_deref(b"Matrix", self.doc)
-                .and_then(Object::as_array)
-                .ok()
-                .and_then(|arr| operands_mat(arr))
-                .unwrap_or_else(Mat::identity);
-
-            // ISO 32000-1 §12.5.5: transform /BBox by /Matrix first, then map the transformed
-            // bounding box into the annotation /Rect.
-            let corners = [
-                ap_matrix.apply(bx0, by0),
-                ap_matrix.apply(bx1, by0),
-                ap_matrix.apply(bx1, by1),
-                ap_matrix.apply(bx0, by1),
-            ];
-            let mut tx_min = f64::INFINITY;
-            let mut tx_max = f64::NEG_INFINITY;
-            let mut ty_min = f64::INFINITY;
-            let mut ty_max = f64::NEG_INFINITY;
-            for (cx, cy) in corners {
-                tx_min = tx_min.min(cx);
-                tx_max = tx_max.max(cx);
-                ty_min = ty_min.min(cy);
-                ty_max = ty_max.max(cy);
+                let saved = self.state.clone();
+                self.state = GraphicsState::default();
+                // Clip annotation appearance stream to /Rect in page user space.
+                self.push_clip_rect(x_min, y_min, x_max, y_max);
+                let map_to_rect = Mat([sx, 0.0, 0.0, sy, x_min - tx_min * sx, y_min - ty_min * sy]);
+                self.state.ctm = map_to_rect.mul(ap_matrix);
+                let ap_res = ap_stream
+                    .dict
+                    .get_deref(b"Resources", self.doc)
+                    .and_then(Object::as_dict)
+                    .ok();
+                let ap_fonts = build_font_map(self.doc, ap_res);
+                if let Ok(bytes) = ap_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
+                {
+                    self.run_stream(&bytes, ap_res, &ap_fonts, 1);
+                }
+                self.state = saved;
+            } else if let Some(sub) = subtype {
+                self.render_synthesized_annotation(annot_dict, sub, rx0, ry0, rx1, ry1);
             }
-            let tbw = (tx_max - tx_min).abs().max(1e-4);
-            let tbh = (ty_max - ty_min).abs().max(1e-4);
-            let sx = rect_w / tbw;
-            let sy = rect_h / tbh;
-            let x_min = rx0.min(rx1);
-            let y_min = ry0.min(ry1);
-            let x_max = rx0.max(rx1);
-            let y_max = ry0.max(ry1);
 
-            let saved = self.state.clone();
-            self.state = GraphicsState::default();
-            // Clip annotation appearance stream to /Rect in page user space.
-            self.push_clip_rect(x_min, y_min, x_max, y_max);
-            let map_to_rect = Mat([sx, 0.0, 0.0, sy, x_min - tx_min * sx, y_min - ty_min * sy]);
-            self.state.ctm = map_to_rect.mul(ap_matrix);
-            let ap_res = ap_stream
-                .dict
-                .get_deref(b"Resources", self.doc)
-                .and_then(Object::as_dict)
-                .ok();
-            let ap_fonts = build_font_map(self.doc, ap_res);
-            if let Ok(bytes) = ap_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES) {
-                self.run_stream(&bytes, ap_res, &ap_fonts, 1);
+            if subtype == Some(b"Link") {
+                self.emit_link_annotation(annot_dict, rx0, ry0, rx1, ry1, page_id_to_num);
             }
-            self.state = saved;
         }
     }
+
+    /// Emit a Strict-CSP-safe SVG `<a>` overlay for `/Subtype /Link` (internal `#pdf-page-N`
+    /// destinations and allowlisted `https:`/`http:`/`mailto:` URIs only).
+    fn emit_link_annotation(
+        &mut self,
+        annot_dict: &Dictionary,
+        rx0: f64,
+        ry0: f64,
+        rx1: f64,
+        ry1: f64,
+        page_id_to_num: &BTreeMap<ObjectId, u32>,
+    ) {
+        let mut internal_page: Option<u32> = None;
+        let mut external_uri: Option<String> = None;
+
+        if let Ok(dest) = annot_dict.get_deref(b"Dest", self.doc) {
+            internal_page = resolve_dest_page_number(self.doc, dest, page_id_to_num);
+        }
+        if internal_page.is_none()
+            && let Ok(action) = annot_dict
+                .get_deref(b"A", self.doc)
+                .and_then(Object::as_dict)
+        {
+            match action
+                .get_deref(b"S", self.doc)
+                .and_then(Object::as_name)
+                .ok()
+            {
+                Some(b"GoTo") => {
+                    if let Ok(d) = action.get_deref(b"D", self.doc) {
+                        internal_page = resolve_dest_page_number(self.doc, d, page_id_to_num);
+                    }
+                }
+                Some(b"URI") => {
+                    if let Ok(u) = action.get_deref(b"URI", self.doc)
+                        && let Some(raw) = decode_pdf_text_string(u)
+                    {
+                        external_uri = sanitize_link_uri(&raw);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (p0, p1, p2, p3) = (
+            self.geom.page_to_svg.apply(rx0, ry0),
+            self.geom.page_to_svg.apply(rx1, ry0),
+            self.geom.page_to_svg.apply(rx1, ry1),
+            self.geom.page_to_svg.apply(rx0, ry1),
+        );
+        let pts = format!(
+            "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
+            p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+        );
+
+        if let Some(pnum) = internal_page {
+            let _ = writeln!(
+                self.body,
+                r##"<a href="#pdf-page-{pnum}"><polygon points="{pts}" fill="transparent"/></a>"##
+            );
+        } else if let Some(uri) = external_uri {
+            let _ = writeln!(
+                self.body,
+                r#"<a href="{}" target="_blank" rel="noopener noreferrer"><polygon points="{pts}" fill="transparent"/></a>"#,
+                escape_xml(&uri)
+            );
+        }
+    }
+
+    /// Synthesize a visual representation for standard annotations lacking an `/AP /N` stream
+    /// (`/Highlight`, `/Underline`, `/StrikeOut`, `/Square`, `/Circle`, `/FreeText`, `/Widget`).
+    fn render_synthesized_annotation(
+        &mut self,
+        annot_dict: &Dictionary,
+        subtype: &[u8],
+        rx0: f64,
+        ry0: f64,
+        rx1: f64,
+        ry1: f64,
+    ) {
+        let color_rgb = |key: &[u8]| -> Option<[u8; 3]> {
+            let arr = annot_dict
+                .get_deref(key, self.doc)
+                .and_then(Object::as_array)
+                .ok()?;
+            let vals: Vec<f64> = arr.iter().filter_map(obj_f64).collect();
+            match vals.len() {
+                1 => {
+                    let g = unit_to_u8(vals[0]);
+                    Some([g, g, g])
+                }
+                3 => Some([
+                    unit_to_u8(vals[0]),
+                    unit_to_u8(vals[1]),
+                    unit_to_u8(vals[2]),
+                ]),
+                4 => Some(cmyk_to_srgb(vals[0], vals[1], vals[2], vals[3])),
+                _ => None,
+            }
+        };
+
+        let min_x = rx0.min(rx1);
+        let max_x = rx0.max(rx1);
+        let min_y = ry0.min(ry1);
+        let max_y = ry0.max(ry1);
+
+        match subtype {
+            b"Highlight" => {
+                let [r, g, b] = color_rgb(b"C").unwrap_or([255, 235, 59]);
+                let quads = extract_quad_points(self.doc, annot_dict);
+                if quads.is_empty() {
+                    let (p0, p1, p2, p3) = (
+                        self.geom.page_to_svg.apply(min_x, min_y),
+                        self.geom.page_to_svg.apply(max_x, min_y),
+                        self.geom.page_to_svg.apply(max_x, max_y),
+                        self.geom.page_to_svg.apply(min_x, max_y),
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="rgb({r},{g},{b})" fill-opacity="0.35" class="bm-multiply"/>"#,
+                        p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                    );
+                } else {
+                    for q in quads {
+                        let p0 = self.geom.page_to_svg.apply(q[0], q[1]);
+                        let p1 = self.geom.page_to_svg.apply(q[2], q[3]);
+                        let p2 = self.geom.page_to_svg.apply(q[6], q[7]);
+                        let p3 = self.geom.page_to_svg.apply(q[4], q[5]);
+                        let _ = writeln!(
+                            self.body,
+                            r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="rgb({r},{g},{b})" fill-opacity="0.35" class="bm-multiply"/>"#,
+                            p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                        );
+                    }
+                }
+            }
+            b"Underline" | b"StrikeOut" => {
+                let is_strike = subtype == b"StrikeOut";
+                let [r, g, b] = color_rgb(b"C").unwrap_or(if is_strike {
+                    [220, 38, 38]
+                } else {
+                    [37, 99, 235]
+                });
+                let y_line = if is_strike {
+                    (min_y + max_y) * 0.5
+                } else {
+                    min_y + 1.0
+                };
+                let p0 = self.geom.page_to_svg.apply(min_x, y_line);
+                let p1 = self.geom.page_to_svg.apply(max_x, y_line);
+                let _ = writeln!(
+                    self.body,
+                    r#"<line x1="{:.2}" y1="{:.2}" x2="{:.2}" y2="{:.2}" stroke="rgb({r},{g},{b})" stroke-width="1.00"/>"#,
+                    p0.0, p0.1, p1.0, p1.1
+                );
+            }
+            b"Square" => {
+                let stroke = color_rgb(b"C")
+                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+                    .unwrap_or_else(|| "rgb(0,0,0)".to_owned());
+                let fill = color_rgb(b"IC")
+                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+                    .unwrap_or_else(|| "none".to_owned());
+                let (p0, p1, p2, p3) = (
+                    self.geom.page_to_svg.apply(min_x, min_y),
+                    self.geom.page_to_svg.apply(max_x, min_y),
+                    self.geom.page_to_svg.apply(max_x, max_y),
+                    self.geom.page_to_svg.apply(min_x, max_y),
+                );
+                let _ = writeln!(
+                    self.body,
+                    r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{fill}" stroke="{stroke}" stroke-width="1.00"/>"#,
+                    p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                );
+            }
+            b"Circle" => {
+                let stroke = color_rgb(b"C")
+                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+                    .unwrap_or_else(|| "rgb(0,0,0)".to_owned());
+                let fill = color_rgb(b"IC")
+                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+                    .unwrap_or_else(|| "none".to_owned());
+                let c = self
+                    .geom
+                    .page_to_svg
+                    .apply((min_x + max_x) * 0.5, (min_y + max_y) * 0.5);
+                let ex = self.geom.page_to_svg.apply(max_x, (min_y + max_y) * 0.5);
+                let ey = self.geom.page_to_svg.apply((min_x + max_x) * 0.5, max_y);
+                let rx = (ex.0 - c.0).hypot(ex.1 - c.1).max(0.5);
+                let ry = (ey.0 - c.0).hypot(ey.1 - c.1).max(0.5);
+                let _ = writeln!(
+                    self.body,
+                    r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{rx:.2}" ry="{ry:.2}" fill="{fill}" stroke="{stroke}" stroke-width="1.00"/>"#,
+                    c.0, c.1
+                );
+            }
+            b"FreeText" => {
+                if let Some([r, g, b]) = color_rgb(b"C") {
+                    let (p0, p1, p2, p3) = (
+                        self.geom.page_to_svg.apply(min_x, min_y),
+                        self.geom.page_to_svg.apply(max_x, min_y),
+                        self.geom.page_to_svg.apply(max_x, max_y),
+                        self.geom.page_to_svg.apply(min_x, max_y),
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="rgb({r},{g},{b})" stroke="none"/>"#,
+                        p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                    );
+                }
+                if let Ok(contents_obj) = annot_dict.get_deref(b"Contents", self.doc)
+                    && let Some(text) = decode_pdf_text_string(contents_obj)
+                    && !text.trim().is_empty()
+                {
+                    let fsz = ((max_y - min_y) * 0.65).clamp(7.0, 14.0);
+                    let pos = self.geom.page_to_svg.apply(
+                        min_x + 2.0,
+                        min_y + (max_y - min_y - fsz) * 0.5 + fsz * 0.15,
+                    );
+                    let _ = writeln!(
+                        self.body,
+                        r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" fill="rgb(15,23,42)">{}</text>"#,
+                        pos.0,
+                        pos.1,
+                        escape_xml(text.trim())
+                    );
+                }
+            }
+            b"Widget" => {
+                let parent = annot_dict
+                    .get_deref(b"Parent", self.doc)
+                    .and_then(Object::as_dict)
+                    .ok();
+                let ft = annot_dict
+                    .get_deref(b"FT", self.doc)
+                    .or_else(|_| {
+                        parent
+                            .ok_or(lopdf::Error::DictKey("Parent".into()))
+                            .and_then(|p| p.get_deref(b"FT", self.doc))
+                    })
+                    .and_then(Object::as_name)
+                    .ok();
+                let v_obj = annot_dict
+                    .get_deref(b"V", self.doc)
+                    .ok()
+                    .or_else(|| parent.and_then(|p| p.get_deref(b"V", self.doc).ok()));
+                match ft {
+                    Some(b"Tx") | Some(b"Ch") => {
+                        if let Some(vo) = v_obj
+                            && let Some(val) = decode_pdf_text_string(vo)
+                            && !val.trim().is_empty()
+                        {
+                            let fsz = ((max_y - min_y) * 0.65).clamp(7.0, 13.0);
+                            let pos = self
+                                .geom
+                                .page_to_svg
+                                .apply(min_x + 2.0, min_y + (max_y - min_y) * 0.25);
+                            let _ = writeln!(
+                                self.body,
+                                r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" fill="rgb(15,23,42)">{}</text>"#,
+                                pos.0,
+                                pos.1,
+                                escape_xml(val.trim())
+                            );
+                        }
+                    }
+                    Some(b"Btn") => {
+                        let checked = annot_dict
+                            .get_deref(b"AS", self.doc)
+                            .and_then(Object::as_name)
+                            .ok()
+                            .or_else(|| v_obj.and_then(|o| o.as_name().ok()))
+                            .is_some_and(|n| !n.eq_ignore_ascii_case(b"Off"));
+                        if checked {
+                            let p0 = self.geom.page_to_svg.apply(
+                                min_x + (max_x - min_x) * 0.2,
+                                min_y + (max_y - min_y) * 0.5,
+                            );
+                            let p1 = self.geom.page_to_svg.apply(
+                                min_x + (max_x - min_x) * 0.42,
+                                min_y + (max_y - min_y) * 0.22,
+                            );
+                            let p2 = self.geom.page_to_svg.apply(
+                                min_x + (max_x - min_x) * 0.82,
+                                min_y + (max_y - min_y) * 0.78,
+                            );
+                            let _ = writeln!(
+                                self.body,
+                                r#"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}" fill="none" stroke="rgb(15,23,42)" stroke-width="1.50" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                                p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sanitize_link_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_dest_page_number(
+    doc: &Document,
+    dest: &Object,
+    page_id_to_num: &BTreeMap<ObjectId, u32>,
+) -> Option<u32> {
+    let arr = match dest {
+        Object::Array(a) => a,
+        Object::Reference(id) => doc.get_object(*id).ok()?.as_array().ok()?,
+        _ => return None,
+    };
+    let page_ref = arr.first()?.as_reference().ok()?;
+    page_id_to_num.get(&page_ref).copied()
+}
+
+fn extract_quad_points(doc: &Document, annot_dict: &Dictionary) -> Vec<[f64; 8]> {
+    let Ok(arr) = annot_dict
+        .get_deref(b"QuadPoints", doc)
+        .and_then(Object::as_array)
+    else {
+        return Vec::new();
+    };
+    let nums: Vec<f64> = arr.iter().filter_map(obj_f64).collect();
+    nums.as_chunks::<8>().0.iter().take(64).copied().collect()
 }
 
 fn is_standard_annot_subtype(sub: &[u8]) -> bool {
@@ -2703,6 +3452,11 @@ fn parse_embedded_fonts<'c>(
         // 3. Raw CFF 1.0 (`/FontFile3 /CIDFontType0C` or `/Type1C`)
         if let Some(cff) = CffFont::parse(bytes) {
             fonts.insert(id, EmbeddedFont::Cff(Box::new(cff)));
+            continue;
+        }
+        // 4. Legacy Adobe Type 1 (`/FontFile` PFB/PFA)
+        if let Some(t1) = Type1Font::parse(bytes) {
+            fonts.insert(id, EmbeddedFont::Type1(Box::new(t1)));
         }
     }
     fonts
@@ -2732,6 +3486,12 @@ fn resolve_embedded_gid(
                 }
                 ttf.lookup_simple_code_gid(byte)
             }
+        }
+        EmbeddedFont::Type1(t1) => {
+            let pdf_name = u8::try_from(code)
+                .ok()
+                .and_then(|b| font.encoding_names.get(&b).map(String::as_str));
+            t1.resolve_gid(code, pdf_name)
         }
     }
 }
@@ -2992,6 +3752,41 @@ fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> FontInfo<'a> {
         resolve_font_descriptor_stream(doc, dict)
     };
 
+    let encoding_names = parse_font_encoding_differences(doc, dict);
+    let type3 = if dict
+        .get_deref(b"Subtype", doc)
+        .and_then(Object::as_name)
+        .is_ok_and(|s| s == b"Type3")
+    {
+        let font_matrix = dict
+            .get_deref(b"FontMatrix", doc)
+            .and_then(Object::as_array)
+            .ok()
+            .and_then(|arr| operands_mat(arr))
+            .unwrap_or(Mat([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]));
+        let mut char_procs = BTreeMap::new();
+        if let Ok(cp_dict) = dict.get_deref(b"CharProcs", doc).and_then(Object::as_dict) {
+            for (name, val) in cp_dict.iter() {
+                if let Ok(id) = val.as_reference()
+                    && let Ok(name_str) = std::str::from_utf8(name)
+                {
+                    char_procs.insert(name_str.to_owned(), id);
+                }
+            }
+        }
+        let resources = dict
+            .get_deref(b"Resources", doc)
+            .and_then(Object::as_dict)
+            .ok();
+        (!char_procs.is_empty()).then_some(Type3FontInfo {
+            font_matrix,
+            char_procs,
+            resources,
+        })
+    } else {
+        None
+    };
+
     FontInfo {
         decoder,
         css_family,
@@ -3002,6 +3797,8 @@ fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> FontInfo<'a> {
         is_identity_cid,
         embedded_font_id,
         cid_to_gid_map,
+        encoding_names,
+        type3,
         has_explicit_widths,
         default_w0,
         w0,
@@ -3009,6 +3806,40 @@ fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> FontInfo<'a> {
         default_w1,
         w2,
     }
+}
+
+fn parse_font_encoding_differences(doc: &Document, font_dict: &Dictionary) -> BTreeMap<u8, String> {
+    let mut map = BTreeMap::new();
+    let Ok(enc_dict) = font_dict
+        .get_deref(b"Encoding", doc)
+        .and_then(Object::as_dict)
+    else {
+        return map;
+    };
+    let Ok(diffs) = enc_dict
+        .get_deref(b"Differences", doc)
+        .and_then(Object::as_array)
+    else {
+        return map;
+    };
+    let mut code: u16 = 0;
+    for item in diffs {
+        match item {
+            Object::Integer(n) if (0..=255).contains(n) => {
+                code = *n as u16;
+            }
+            Object::Name(n) => {
+                if code <= 255
+                    && let Ok(name) = std::str::from_utf8(n)
+                {
+                    map.insert(code as u8, name.to_owned());
+                }
+                code = code.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    map
 }
 
 fn resolve_font_descriptor_stream(doc: &Document, font_dict: &Dictionary) -> Option<ObjectId> {
@@ -3032,6 +3863,12 @@ fn resolve_font_descriptor_stream(doc: &Document, font_dict: &Dictionary) -> Opt
         && doc.get_object(ff2_id).and_then(Object::as_stream).is_ok()
     {
         return Some(ff2_id);
+    }
+    // 3. Embedded Adobe Type 1 (/FontFile PFB/PFA)
+    if let Ok(ff1_id) = fd.get(b"FontFile").and_then(Object::as_reference)
+        && doc.get_object(ff1_id).and_then(Object::as_stream).is_ok()
+    {
+        return Some(ff1_id);
     }
     None
 }
@@ -3528,6 +4365,19 @@ fn decode_grayscale_mask_samples(
         return None;
     }
     let filters = mask_stream.filters().unwrap_or_default();
+    if filters.last().is_some_and(|&f| f == b"JBIG2Decode") {
+        let (jw, jh, mut gray) = decode_jbig2_bitmap(doc, mask_stream, &filters)?;
+        if is_decode_inverted(doc, mask_stream) {
+            for b in &mut gray {
+                *b = 255 - *b;
+            }
+        }
+        return Some(if jw == mw && jh == mh {
+            gray
+        } else {
+            resample_alpha(&gray, jw, jh, mw, mh)
+        });
+    }
     let raw = if filters
         .last()
         .is_some_and(|&f| f == b"CCITTFaxDecode" || f == b"CCF")
@@ -3631,6 +4481,22 @@ fn resample_alpha(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) ->
         }
     }
     out
+}
+
+/// Extract optional PDF 1.4 `/SMask /Matte` preblended background color components.
+fn resolve_smask_matte(doc: &Document, stream: &Stream) -> Option<Vec<f64>> {
+    let smask = stream
+        .dict
+        .get_deref(b"SMask", doc)
+        .and_then(Object::as_stream)
+        .ok()?;
+    let arr = smask
+        .dict
+        .get_deref(b"Matte", doc)
+        .and_then(Object::as_array)
+        .ok()?;
+    let vals: Vec<f64> = arr.iter().filter_map(obj_f64).collect();
+    (!vals.is_empty()).then_some(vals)
 }
 
 /// Resolve an image's optional `/SMask` or explicit 1-bit `/Mask` stream into an alpha plane
@@ -3753,6 +4619,10 @@ fn raster_stream_to_image(
     // 0. JPEG 2000 (`JPXDecode`, ISO 32000-1 §7.4.9; PDF/A-2/3/4), including chained outer filters
     if filters.last().is_some_and(|&f| f == b"JPXDecode") {
         return decode_jpx_to_image(doc, resources, stream, filters);
+    }
+    // 0b. JBIG2 (`JBIG2Decode`, PDF 1.4 §7.4.7; PDF/A-2/3/4), including `/JBIG2Globals`
+    if filters.last().is_some_and(|&f| f == b"JBIG2Decode") {
+        return decode_jbig2_to_image(doc, resources, stream, filters, fill_rgb);
     }
 
     let width = stream
@@ -3992,11 +4862,13 @@ fn raster_stream_to_image(
         None
     };
 
+    let matte = resolve_smask_matte(doc, stream);
     let mut raw_samples = vec![0u16; n_comps];
     let mut mapped = vec![0.0f64; n_comps];
     for y in 0..h {
         let row = &raw[y * row_bytes..(y + 1) * row_bytes];
         for x in 0..w {
+            let px_idx = y * w + x;
             for c in 0..n_comps {
                 let sample_idx = x * n_comps + c;
                 let s_val: u16 = match bpc {
@@ -4017,11 +4889,26 @@ fn raster_stream_to_image(
                 let (d0, d1) = decode[c];
                 mapped[c] = d0 + (f64::from(s_val) / max_sample) * (d1 - d0);
             }
+            if let (Some(m_arr), Some(a_buf)) = (matte.as_deref(), eff_alpha.as_deref())
+                && m_arr.len() >= n_comps
+                && let Some(&a_byte) = a_buf.get(px_idx)
+                && a_byte > 0
+                && a_byte < 255
+            {
+                let a = f64::from(a_byte) / 255.0;
+                for c in 0..n_comps {
+                    let (d0, d1) = decode[c];
+                    let lo = d0.min(d1);
+                    let hi = d0.max(d1);
+                    let m = m_arr[c];
+                    mapped[c] = ((mapped[c] - m) / a + m).clamp(lo, hi);
+                }
+            }
             if let (Some(ck), Some(a_buf)) = (color_key_mask.as_deref(), eff_alpha.as_mut())
                 && ck.len() >= n_comps
                 && (0..n_comps).all(|c| raw_samples[c] >= ck[c].0 && raw_samples[c] <= ck[c].1)
             {
-                a_buf[y * w + x] = 0;
+                a_buf[px_idx] = 0;
             }
             let px = cs.to_rgb(&mapped).unwrap_or([0, 0, 0]);
             rgb.extend_from_slice(&px);
@@ -4214,6 +5101,165 @@ fn decode_jpx_to_image(
         &rgb,
         eff_alpha.as_deref(),
     ))
+}
+
+/// Decode a `JBIG2Decode` stream (plus optional `/DecodeParms /JBIG2Globals` dictionary) into
+/// 8-bit grayscale samples (`0 = black`, `255 = white`) via pure-Rust `hayro-jbig2`.
+fn decode_jbig2_bitmap(
+    doc: &Document,
+    stream: &Stream,
+    filters: &[&[u8]],
+) -> Option<(u32, u32, Vec<u8>)> {
+    use hayro_jbig2::{
+        DecodeSettings, File as Jbig2File, Globals as Jbig2Globals, Page as Jbig2Page,
+    };
+
+    const MAX_JBIG2_PIXELS: u64 = 16_000_000;
+    const MAX_JBIG2_MEMORY: usize = 32 * 1024 * 1024;
+
+    let jbig2_bytes = decode_stream_before_terminal_filter(stream, filters)?;
+    if jbig2_bytes.is_empty() || jbig2_bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+
+    let settings = DecodeSettings {
+        strict: false,
+        memory_limit: Some(MAX_JBIG2_MEMORY),
+        cancel: None,
+    };
+
+    let globals = extract_decode_parms(doc, stream, filters.len().saturating_sub(1))
+        .and_then(|dp| dp.get_deref(b"JBIG2Globals", doc).ok())
+        .and_then(|obj| obj.as_stream().ok())
+        .and_then(|gs| gs.decompressed_content_with_limit(MAX_IMAGE_BYTES).ok())
+        .and_then(|gbytes| Jbig2Globals::new(&gbytes, &settings).ok());
+
+    let bitmap =
+        if let Ok(page) = Jbig2Page::new_embedded(&jbig2_bytes, globals.as_ref(), &settings) {
+            let w = page.width();
+            let h = page.height();
+            if w == 0
+                || h == 0
+                || w > 8192
+                || h > 8192
+                || u64::from(w) * u64::from(h) > MAX_JBIG2_PIXELS
+            {
+                return None;
+            }
+            page.decode().ok()?
+        } else {
+            let file = Jbig2File::new(&jbig2_bytes, &settings).ok()?;
+            let page = file.page(0)?;
+            let w = page.width();
+            let h = page.height();
+            if w == 0
+                || h == 0
+                || w > 8192
+                || h > 8192
+                || u64::from(w) * u64::from(h) > MAX_JBIG2_PIXELS
+            {
+                return None;
+            }
+            page.decode().ok()?
+        };
+
+    let w = bitmap.width();
+    let h = bitmap.height();
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > MAX_JBIG2_PIXELS {
+        return None;
+    }
+    let data = bitmap.data_u8().ok()?;
+    let expected = (w as usize).checked_mul(h as usize)?;
+    if data.len() < expected {
+        return None;
+    }
+    Some((w, h, data[..expected].to_vec()))
+}
+
+/// Render a `JBIG2Decode` Image XObject (including `/ImageMask`, `/Indexed` 2-color palette,
+/// `/Decode` polarity inversion, and `/SMask` / `/Mask`) into an inline PNG data URI.
+fn decode_jbig2_to_image(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    stream: &Stream,
+    filters: &[&[u8]],
+    fill_rgb: [u8; 3],
+) -> Option<ImageRender> {
+    let (width, height, mut gray) = decode_jbig2_bitmap(doc, stream, filters)?;
+    let inverted = is_decode_inverted(doc, stream);
+    if inverted {
+        for b in &mut gray {
+            *b = 255 - *b;
+        }
+    }
+    let is_image_mask = stream
+        .dict
+        .get_deref(b"ImageMask", doc)
+        .and_then(Object::as_bool)
+        .unwrap_or(false);
+
+    if is_image_mask {
+        // Default /Decode [0 1]: 0 (black) paints fill_rgb, 255 (white) is transparent.
+        let mut rgba = Vec::with_capacity(
+            (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?,
+        );
+        for &g in &gray {
+            if g < 128 {
+                rgba.extend_from_slice(&[fill_rgb[0], fill_rgb[1], fill_rgb[2], 255]);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+        let (out_w, out_h, out_pixels) = downsample_if_large(width, height, 4, &rgba, false);
+        let png = encode_minimal_png(out_w, out_h, 8, 6, out_w as usize * 4, &out_pixels);
+        return Some(ImageRender::DataUri(format!(
+            "data:image/png;base64,{}",
+            encode_base64(&png)
+        )));
+    }
+
+    let cs_obj = stream.dict.get_deref(b"ColorSpace", doc).ok();
+    let cs = cs_obj
+        .and_then(|o| resolve_color_space(doc, resources, o))
+        .unwrap_or_else(|| Arc::new(PdfColorSpace::DeviceGray));
+    let alpha_plane = resolve_image_alpha_plane(doc, stream, width, height);
+
+    if let PdfColorSpace::Indexed { ref palette_rgb } = *cs
+        && !palette_rgb.is_empty()
+    {
+        let c0 = palette_rgb[0];
+        let c1 = palette_rgb.get(1).copied().unwrap_or(c0);
+        let mut rgb = Vec::with_capacity(gray.len().checked_mul(3)?);
+        for &g in &gray {
+            rgb.extend_from_slice(if g < 128 { &c0 } else { &c1 });
+        }
+        return Some(encode_rgb_or_rgba_image(
+            width,
+            height,
+            &rgb,
+            alpha_plane.as_deref(),
+        ));
+    }
+
+    if let Some(alpha) = alpha_plane {
+        let mut rgb = Vec::with_capacity(gray.len().checked_mul(3)?);
+        for &g in &gray {
+            rgb.extend_from_slice(&[g, g, g]);
+        }
+        return Some(encode_rgb_or_rgba_image(width, height, &rgb, Some(&alpha)));
+    }
+
+    if gray.iter().all(|&b| b == gray[0]) {
+        return Some(ImageRender::SolidRgb([gray[0], gray[0], gray[0]]));
+    }
+    let (out_w, out_h, out_pixels) = downsample_if_large(width, height, 1, &gray, false);
+    let png = encode_minimal_png(out_w, out_h, 8, 0, out_w as usize, &out_pixels);
+    Some(ImageRender::DataUri(format!(
+        "data:image/png;base64,{}",
+        encode_base64(&png)
+    )))
 }
 
 fn decode_indexed_raster(
