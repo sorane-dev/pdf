@@ -21,16 +21,37 @@ fn to_js_err(err: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&err.to_string())
 }
 
-/// Inspect raw PDF bytes and return structured metadata, XMP, text, and embedded files as JSON.
+/// Inspect raw PDF bytes and return structured metadata, XMP, Tagged PDF structure tree,
+/// page labels, text, and embedded files as JSON.
 #[wasm_bindgen]
 pub fn inspect_pdf_json(bytes: &[u8]) -> Result<String, JsValue> {
     wasm_bridge::inspect_pdf_json(bytes).map_err(to_js_err)
+}
+
+/// Inspect raw PDF bytes (with an optional user/owner password) and return [`crate::PdfInspection`] as JSON.
+#[wasm_bindgen]
+pub fn inspect_pdf_with_password_json(
+    bytes: &[u8],
+    password: Option<String>,
+) -> Result<String, JsValue> {
+    wasm_bridge::inspect_pdf_with_password_json(bytes, password.as_deref()).map_err(to_js_err)
 }
 
 /// Render a single 1-indexed PDF page into a Strict-CSP-safe standalone SVG document.
 #[wasm_bindgen]
 pub fn render_pdf_page_svg(bytes: &[u8], page_number: u32) -> Result<String, JsValue> {
     wasm_bridge::render_pdf_page_svg_str(bytes, page_number).map_err(to_js_err)
+}
+
+/// Render a single 1-indexed PDF page (with an optional password) into a Strict-CSP-safe standalone SVG document.
+#[wasm_bindgen]
+pub fn render_pdf_page_svg_with_password(
+    bytes: &[u8],
+    page_number: u32,
+    password: Option<String>,
+) -> Result<String, JsValue> {
+    wasm_bridge::render_pdf_page_svg_with_password_str(bytes, page_number, password.as_deref())
+        .map_err(to_js_err)
 }
 
 /// Render up to `max_pages` (default 16) PDF pages into Strict-CSP-safe SVG records as JSON.
@@ -42,10 +63,32 @@ pub fn render_pdf_pages_svg_json(
     wasm_bridge::render_pdf_pages_svg_json(bytes, max_pages).map_err(to_js_err)
 }
 
+/// Render up to `max_pages` (default 16) PDF pages (with an optional password) into Strict-CSP-safe SVG records as JSON.
+#[wasm_bindgen]
+pub fn render_pdf_pages_svg_with_password_json(
+    bytes: &[u8],
+    max_pages: Option<usize>,
+    password: Option<String>,
+) -> Result<String, JsValue> {
+    wasm_bridge::render_pdf_pages_svg_with_password_json(bytes, max_pages, password.as_deref())
+        .map_err(to_js_err)
+}
+
 /// Render up to `max_pages` (default 16) PDF pages into a Strict-CSP-safe HTML fragment.
 #[wasm_bindgen]
 pub fn render_pdf_pages_html(bytes: &[u8], max_pages: Option<usize>) -> Result<String, JsValue> {
     wasm_bridge::render_pdf_pages_html_str(bytes, max_pages).map_err(to_js_err)
+}
+
+/// Render up to `max_pages` (default 16) PDF pages (with an optional password) into a Strict-CSP-safe HTML fragment.
+#[wasm_bindgen]
+pub fn render_pdf_pages_html_with_password(
+    bytes: &[u8],
+    max_pages: Option<usize>,
+    password: Option<String>,
+) -> Result<String, JsValue> {
+    wasm_bridge::render_pdf_pages_html_with_password_str(bytes, max_pages, password.as_deref())
+        .map_err(to_js_err)
 }
 
 /// Statically audit raw PDF bytes for JS, active actions, XFA, URIs, embedded files, and Shadow Attacks.

@@ -30,6 +30,48 @@ pub(crate) fn extract_opentype_cff(data: &[u8]) -> Option<&[u8]> {
     find_table(data, &tables, b"CFF ")
 }
 
+/// Extracted OpenType `CFF2` table slice with `head` `unitsPerEm` and `hmtx` advance widths
+/// (normalized to 1000-unit em space).
+pub(crate) struct OpenTypeCff2<'a> {
+    pub cff2: &'a [u8],
+    pub units_per_em: u16,
+    pub hmtx_widths: Vec<f64>,
+}
+
+/// Extract an OpenType `CFF2` table (OpenType 1.8+ / Variable Fonts) along with `head`
+/// `unitsPerEm` and `hmtx` advance widths, if present.
+pub(crate) fn extract_opentype_cff2(data: &[u8]) -> Option<OpenTypeCff2<'_>> {
+    let tables = parse_sfnt_tables(data)?;
+    let cff2 = find_table(data, &tables, b"CFF2")?;
+    let units_per_em = find_table(data, &tables, b"head")
+        .filter(|h| h.len() >= 20)
+        .map(|h| u16::from_be_bytes([h[18], h[19]]))
+        .filter(|&u| u > 0)
+        .unwrap_or(1000);
+    let mut hmtx_widths = Vec::new();
+    if let (Some(hhea), Some(hmtx)) = (
+        find_table(data, &tables, b"hhea").filter(|h| h.len() >= 36),
+        find_table(data, &tables, b"hmtx"),
+    ) {
+        let num_hmetrics = usize::from(u16::from_be_bytes([hhea[34], hhea[35]]));
+        let scale = 1000.0 / f64::from(units_per_em);
+        hmtx_widths.reserve(num_hmetrics.min(65_536));
+        for idx in 0..num_hmetrics.min(65_536) {
+            let off = idx * 4;
+            let Some(bytes) = hmtx.get(off..off + 2) else {
+                break;
+            };
+            let adv = u16::from_be_bytes([bytes[0], bytes[1]]);
+            hmtx_widths.push(f64::from(adv) * scale);
+        }
+    }
+    Some(OpenTypeCff2 {
+        cff2,
+        units_per_em,
+        hmtx_widths,
+    })
+}
+
 /// Parsed TrueType (`glyf`/`loca`) font capable of mapping character codes or GIDs to SVG paths.
 #[derive(Debug)]
 pub(crate) struct TtfFont<'a> {

@@ -10,8 +10,85 @@ export interface InitPdfOptions {
   wasmBytes?: BufferSource;
 }
 
-export interface PdfRenderOptions extends InitPdfOptions {
+export interface PdfInspectOptions extends InitPdfOptions {
+  /** Optional user or owner password for encrypted PDFs. */
+  password?: string;
+}
+
+export interface PdfRenderOptions extends PdfInspectOptions {
   maxPages?: number;
+}
+
+export interface PdfAConformance {
+  part: number;
+  conformance?: string;
+  rev?: string;
+  label: string;
+}
+
+export interface PdfOutlineItem {
+  title: string;
+  page_number?: number;
+  children?: PdfOutlineItem[];
+}
+
+export interface PdfStructureNode {
+  role: string;
+  namespace?: string;
+  lang?: string;
+  alt?: string;
+  actual_text?: string;
+  page_number?: number;
+  text?: string;
+  children?: PdfStructureNode[];
+}
+
+export interface PdfEmbeddedFile {
+  name: string;
+  mime_type?: string;
+  description?: string;
+  af_relationship?: string;
+  size_bytes: number;
+  is_xml: boolean;
+  sha256?: string;
+  artifact_kind?: string;
+}
+
+export interface PdfInspection {
+  version: string;
+  page_count: number;
+  encrypted: boolean;
+  decrypted?: boolean;
+  pdfa_conformance?: PdfAConformance;
+  language?: string;
+  title?: string;
+  author?: string;
+  subject?: string;
+  creator?: string;
+  producer?: string;
+  creation_date?: string;
+  mod_date?: string;
+  xmp_metadata_xml?: string;
+  output_intents?: string[];
+  outlines?: PdfOutlineItem[];
+  page_labels?: string[];
+  is_tagged?: boolean;
+  structure_tree?: PdfStructureNode[];
+  page_sizes_mm?: [number, number][];
+  page_texts?: string[];
+  embedded_files?: PdfEmbeddedFile[];
+  form_field_count: number;
+  signature_field_count: number;
+  has_dss: boolean;
+  diagnostics?: string[];
+}
+
+export interface PdfRenderedPage {
+  page_number: number;
+  width_pt: number;
+  height_pt: number;
+  svg: string;
+  diagnostics?: string[];
 }
 
 export interface PdfAuditOptions {
@@ -117,13 +194,13 @@ export interface PreparedDocTimestampHandle {
 
 export function initPdf(options?: InitPdfOptions): Promise<Record<string, unknown>>;
 
-export function inspectPdfJson(input: ByteInput, options?: InitPdfOptions): Promise<string>;
-export function inspectPdf(input: ByteInput, options?: InitPdfOptions): Promise<unknown>;
+export function inspectPdfJson(input: ByteInput, options?: PdfInspectOptions): Promise<string>;
+export function inspectPdf(input: ByteInput, options?: PdfInspectOptions): Promise<PdfInspection>;
 
 export function renderPdfPageSvg(
   input: ByteInput,
   pageNumber: number,
-  options?: InitPdfOptions,
+  options?: PdfInspectOptions,
 ): Promise<string>;
 export function renderPdfPagesSvgJson(
   input: ByteInput,
@@ -132,7 +209,7 @@ export function renderPdfPagesSvgJson(
 export function renderPdfPagesSvg(
   input: ByteInput,
   options?: PdfRenderOptions,
-): Promise<unknown[]>;
+): Promise<PdfRenderedPage[]>;
 export function renderPdfPagesHtml(
   input: ByteInput,
   options?: PdfRenderOptions,

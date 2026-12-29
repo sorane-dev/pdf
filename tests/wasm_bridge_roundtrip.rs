@@ -118,6 +118,70 @@ fn wasm_bridge_core_inspect_render_audit_disarm_and_embed() {
 }
 
 #[test]
+fn wasm_bridge_password_inspect_and_render_helpers() {
+    use lopdf::{EncryptionState, EncryptionVersion, Permissions};
+
+    let mut doc = Document::load_mem(&build_sample_pdf()).expect("load sample PDF");
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::string_literal("fedcba9876543210"),
+            Object::string_literal("fedcba9876543210"),
+        ]),
+    );
+    let enc = EncryptionState::try_from(EncryptionVersion::V2 {
+        document: &doc,
+        owner_password: "owner-pw",
+        user_password: "wasm-user-pw",
+        key_length: 128,
+        permissions: Permissions::PRINTABLE,
+    })
+    .expect("create V2 encryption");
+    doc.encrypt(&enc).expect("encrypt PDF");
+    let mut encrypted = Vec::new();
+    doc.save_to(&mut encrypted).expect("save encrypted PDF");
+
+    // Wrong / omitted password fails on user-password-protected PDF
+    assert!(wasm_bridge::inspect_pdf_with_password_json(&encrypted, Some("wrong")).is_err());
+
+    // Correct password unlocks inspect + SVG + pages + HTML
+    let info_json = wasm_bridge::inspect_pdf_with_password_json(&encrypted, Some("wasm-user-pw"))
+        .expect("inspect encrypted PDF with password");
+    let info: serde_json::Value = serde_json::from_str(&info_json).expect("parse inspect JSON");
+    assert_eq!(info["encrypted"], true);
+    assert_eq!(info["decrypted"], true);
+    assert!(
+        info["page_texts"][0]
+            .as_str()
+            .unwrap()
+            .contains("Sorane PDF Wasm Bridge")
+    );
+
+    let svg =
+        wasm_bridge::render_pdf_page_svg_with_password_str(&encrypted, 1, Some("wasm-user-pw"))
+            .expect("render page 1 SVG with password");
+    assert!(svg.contains("Sorane PDF Wasm Bridge"));
+    assert!(!svg.contains("style="));
+
+    let pages_json = wasm_bridge::render_pdf_pages_svg_with_password_json(
+        &encrypted,
+        Some(4),
+        Some("wasm-user-pw"),
+    )
+    .expect("render pages JSON with password");
+    let pages: serde_json::Value = serde_json::from_str(&pages_json).expect("parse pages JSON");
+    assert_eq!(pages.as_array().unwrap().len(), 1);
+
+    let html = wasm_bridge::render_pdf_pages_html_with_password_str(
+        &encrypted,
+        Some(4),
+        Some("wasm-user-pw"),
+    )
+    .expect("render HTML with password");
+    assert!(html.contains("Sorane PDF Wasm Bridge"));
+}
+
+#[test]
 fn ecdsa_p1363_to_der_handles_high_bit_and_leading_zeros() {
     // r has high bit set (needs 0x00 prefix), s has leading zeros (must strip)
     let mut raw = [0u8; 64];

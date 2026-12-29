@@ -26,7 +26,7 @@ use super::{
         resolve_default_device_cs, unit_to_u8,
     },
     shading::rasterize_mesh_or_function_shading,
-    ttf::{TtfFont, extract_opentype_cff},
+    ttf::{TtfFont, extract_opentype_cff, extract_opentype_cff2},
     type1::Type1Font,
 };
 use crate::util::{decode_pdf_text_string, escape_xml};
@@ -1148,12 +1148,67 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     Object::Stream(s) => &s.dict,
                     _ => return None,
                 };
+                let pat_ca = pat_dict
+                    .get_deref(b"ExtGState", self.doc)
+                    .and_then(Object::as_dict)
+                    .ok()
+                    .and_then(|gs| gs.get_deref(b"ca", self.doc).ok())
+                    .and_then(obj_f64)
+                    .map(|v| v.clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
                 // Pattern coordinate space is relative to initial page space via pat_mat
                 let saved_ctm = self.state.ctm;
                 self.state.ctm = pat_mat;
                 let res_gid = self.define_shading_gradient(sh_dict, resources);
                 self.state.ctm = saved_ctm;
-                res_gid.map(|(gid, _)| format!("url(#{gid})"))
+                if let Some((gid, _)) = res_gid {
+                    if pat_ca < 0.995 {
+                        self.pattern_seq += 1;
+                        let pid = format!("pat{}", self.pattern_seq);
+                        let vw = self.geom.view_width;
+                        let vh = self.geom.view_height;
+                        let _ = writeln!(
+                            self.defs,
+                            r#"<pattern id="{pid}" patternUnits="userSpaceOnUse" x="0" y="0" width="{vw:.2}" height="{vh:.2}"><rect x="0" y="0" width="{vw:.2}" height="{vh:.2}" fill="url(#{gid})" fill-opacity="{pat_ca:.3}"/></pattern>"#
+                        );
+                        return Some(format!("url(#{pid})"));
+                    }
+                    return Some(format!("url(#{gid})"));
+                }
+                // Function & Mesh Shadings (Types 1, 4, 5, 6, 7) via rasterized PNG pattern
+                let pdf_to_svg = self.geom.page_to_svg.mul(pat_mat).0;
+                let raster = rasterize_mesh_or_function_shading(
+                    self.doc,
+                    resources,
+                    sh_obj,
+                    pdf_to_svg,
+                    self.geom.view_width,
+                    self.geom.view_height,
+                )?;
+                let png = encode_minimal_png(
+                    raster.width_px,
+                    raster.height_px,
+                    8,
+                    6,
+                    raster.width_px as usize * 4,
+                    &raster.rgba,
+                );
+                let href = format!("data:image/png;base64,{}", encode_base64(&png));
+                let op_attr = if pat_ca < 0.995 {
+                    format!(r#" opacity="{pat_ca:.3}""#)
+                } else {
+                    String::new()
+                };
+                self.pattern_seq += 1;
+                let pid = format!("pat{}", self.pattern_seq);
+                let vw = self.geom.view_width;
+                let vh = self.geom.view_height;
+                let _ = writeln!(
+                    self.defs,
+                    r#"<pattern id="{pid}" patternUnits="userSpaceOnUse" x="0" y="0" width="{vw:.2}" height="{vh:.2}"><image x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" preserveAspectRatio="none" href="{href}"{op_attr}/></pattern>"#,
+                    raster.x, raster.y, raster.w, raster.h
+                );
+                Some(format!("url(#{pid})"))
             }
             // Tiling Pattern (ISO 32000-1 §8.7.3)
             1 => {
@@ -1171,20 +1226,22 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     obj_f64(&bbox_arr[2])?,
                     obj_f64(&bbox_arr[3])?,
                 );
+                let bbox_w = (bx1 - bx0).abs().max(1e-3);
+                let bbox_h = (by1 - by0).abs().max(1e-3);
                 let x_step = pat_dict
                     .get_deref(b"XStep", self.doc)
                     .ok()
                     .and_then(obj_f64)
                     .map(f64::abs)
                     .filter(|&v| v > 1e-3)
-                    .unwrap_or_else(|| (bx1 - bx0).abs().max(1.0));
+                    .unwrap_or(bbox_w);
                 let y_step = pat_dict
                     .get_deref(b"YStep", self.doc)
                     .ok()
                     .and_then(obj_f64)
                     .map(f64::abs)
                     .filter(|&v| v > 1e-3)
-                    .unwrap_or_else(|| (by1 - by0).abs().max(1.0));
+                    .unwrap_or(bbox_h);
                 let pat_bytes = stream
                     .decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
                     .ok()?;
@@ -1196,7 +1253,6 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 let pat_res = own_res.or(resources);
 
                 // Render tiling cell into a temporary buffer in pattern user space
-                // (flipped Y-down around y_step so SVG <pattern> coordinates match)
                 let saved_body = std::mem::take(&mut self.body);
                 let saved_state = self.state.clone();
                 let saved_geom = self.geom;
@@ -1232,6 +1288,18 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 }
                 self.pattern_seq += 1;
                 let pid = format!("pat{}", self.pattern_seq);
+                // Clip cell content to BBox when BBox is strictly smaller than (XStep, YStep)
+                let cell_markup = if bbox_w + 0.01 < x_step || bbox_h + 0.01 < y_step {
+                    self.clip_seq += 1;
+                    let cid = format!("cp{}", self.clip_seq);
+                    let _ = writeln!(
+                        self.defs,
+                        r#"<clipPath id="{cid}"><rect x="0" y="0" width="{bbox_w:.2}" height="{bbox_h:.2}"/></clipPath>"#
+                    );
+                    format!(r#"<g clip-path="url(#{cid})">{cell_body}</g>"#)
+                } else {
+                    cell_body
+                };
                 // Map pattern cell space -> page user space -> SVG viewport
                 let pat_to_svg = self.geom.page_to_svg.mul(pat_mat).mul(Mat([
                     1.0,
@@ -1244,7 +1312,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 let [ma, mb, mc, md, me, mf] = pat_to_svg.0;
                 let _ = writeln!(
                     self.defs,
-                    r#"<pattern id="{pid}" patternUnits="userSpaceOnUse" width="{x_step:.2}" height="{y_step:.2}" patternTransform="matrix({ma:.5} {mb:.5} {mc:.5} {md:.5} {me:.2} {mf:.2})">{cell_body}</pattern>"#
+                    r#"<pattern id="{pid}" patternUnits="userSpaceOnUse" width="{x_step:.2}" height="{y_step:.2}" patternTransform="matrix({ma:.5} {mb:.5} {mc:.5} {md:.5} {me:.2} {mf:.2})">{cell_markup}</pattern>"#
                 );
                 Some(format!("url(#{pid})"))
             }
@@ -1916,7 +1984,8 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 }
                 Object::Integer(n) => {
                     let shift = -(*n as f64) / 1000.0 * font_sz;
-                    if *n < -220 {
+                    let should_split = if is_vert { n.abs() > 220 } else { *n < -220 };
+                    if should_split {
                         if !combined.is_empty() {
                             self.emit_svg_text(&combined, start_tm, font, false);
                             combined.clear();
@@ -1937,9 +2006,14 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                         };
                     }
                 }
-                Object::Real(n) => {
+                Object::Real(n) if n.is_finite() => {
                     let shift = -(*n) / 1000.0 * font_sz;
-                    if *n < -220.0 {
+                    let should_split = if is_vert {
+                        n.abs() > 220.0
+                    } else {
+                        *n < -220.0
+                    };
+                    if should_split {
                         if !combined.is_empty() {
                             self.emit_svg_text(&combined, start_tm, font, false);
                             combined.clear();
@@ -2287,8 +2361,10 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         }
         let full = self.geom.page_to_svg.mul(self.state.ctm).mul(tm);
         let (sx, sy) = full.apply(0.0, self.state.text_rise);
-
         let raw_size = (self.state.font_size * full.scale_mag()).abs();
+        if !sx.is_finite() || !sy.is_finite() || !raw_size.is_finite() {
+            return;
+        }
         let eff_size = raw_size.clamp(2.0, 400.0);
         let family = font.map_or(
             r#""Bunsen Mincho", "Hiragino Mincho ProN", "Yu Mincho", serif"#,
@@ -2304,11 +2380,16 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         } else {
             ""
         };
+        let writing_mode = if font.is_some_and(|f| f.is_vertical) {
+            r#" writing-mode="tb""#
+        } else {
+            ""
+        };
         let state_attrs = self.paint_state_attrs();
 
         // Check for text rotation (in SVG Y-down viewport coordinates, including page /Rotate)
         let angle_rad = full.0[1].atan2(full.0[0]);
-        let transform_attr = if angle_rad.abs() > 0.01 {
+        let transform_attr = if angle_rad.is_finite() && angle_rad.abs() > 0.01 {
             let deg = angle_rad.to_degrees();
             format!(r#" transform="rotate({deg:.2} {sx:.2} {sy:.2})""#)
         } else {
@@ -2318,7 +2399,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         if invisible_overlay {
             let _ = writeln!(
                 self.body,
-                r#"<text x="{sx:.2}" y="{sy:.2}" font-size="{eff_size:.2}" font-family='{family}' fill="none" fill-opacity="0"{transform_attr} xml:space="preserve">{}</text>"#,
+                r#"<text x="{sx:.2}" y="{sy:.2}" font-size="{eff_size:.2}" font-family='{family}'{writing_mode} fill="none" fill-opacity="0"{transform_attr} xml:space="preserve">{}</text>"#,
                 escape_xml(text)
             );
             return;
@@ -2349,7 +2430,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
 
         let _ = writeln!(
             self.body,
-            r#"<text x="{sx:.2}" y="{sy:.2}" font-size="{eff_size:.2}" font-family='{family}'{weight}{style} fill="{fill_attr}"{opacity}{stroke_attrs}{transform_attr}{state_attrs} xml:space="preserve">{}</text>"#,
+            r#"<text x="{sx:.2}" y="{sy:.2}" font-size="{eff_size:.2}" font-family='{family}'{weight}{style}{writing_mode} fill="{fill_attr}"{opacity}{stroke_attrs}{transform_attr}{state_attrs} xml:space="preserve">{}</text>"#,
             escape_xml(text)
         );
     }
@@ -2708,7 +2789,7 @@ fn render_page_with_cache<'a, 'c>(
 
     let mut renderer = PageRenderer::new(doc, embedded_fonts, ocg, geom);
     renderer.run_stream(&content_bytes, res_dict, fonts, 0);
-    renderer.render_page_annotations(page_id, page_id_to_num);
+    renderer.render_page_annotations(page_id, res_dict, page_id_to_num);
     Some(renderer.finish(page_num))
 }
 
@@ -2716,6 +2797,7 @@ impl<'a> PageRenderer<'a, '_> {
     fn render_page_annotations(
         &mut self,
         page_id: ObjectId,
+        page_resources: Option<&'a Dictionary>,
         page_id_to_num: &BTreeMap<ObjectId, u32>,
     ) {
         let Ok(page_dict) = self.doc.get_dictionary(page_id) else {
@@ -2727,6 +2809,14 @@ impl<'a> PageRenderer<'a, '_> {
         else {
             return;
         };
+        let acroform_dr = self
+            .doc
+            .catalog()
+            .ok()
+            .and_then(|c| c.get_deref(b"AcroForm", self.doc).ok())
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|af| af.get_deref(b"DR", self.doc).ok())
+            .and_then(|o| o.as_dict().ok());
         for annot_ref in annots.iter().take(MAX_ANNOTS_PER_PAGE) {
             let Ok(annot_dict) = self
                 .doc
@@ -2774,7 +2864,7 @@ impl<'a> PageRenderer<'a, '_> {
             };
             let rect_w = (rx1 - rx0).abs();
             let rect_h = (ry1 - ry0).abs();
-            if rect_w < 1.0 || rect_h < 1.0 {
+            if !rect_w.is_finite() || !rect_h.is_finite() || rect_w < 0.01 || rect_h < 0.01 {
                 continue;
             }
 
@@ -2863,7 +2953,9 @@ impl<'a> PageRenderer<'a, '_> {
                     .dict
                     .get_deref(b"Resources", self.doc)
                     .and_then(Object::as_dict)
-                    .ok();
+                    .ok()
+                    .or(acroform_dr)
+                    .or(page_resources);
                 let ap_fonts = build_font_map(self.doc, ap_res);
                 if let Ok(bytes) = ap_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
                 {
@@ -3112,64 +3204,330 @@ impl<'a> PageRenderer<'a, '_> {
                     .get_deref(b"Parent", self.doc)
                     .and_then(Object::as_dict)
                     .ok();
-                let ft = annot_dict
-                    .get_deref(b"FT", self.doc)
-                    .or_else(|_| {
-                        parent
-                            .ok_or(lopdf::Error::DictKey("Parent".into()))
-                            .and_then(|p| p.get_deref(b"FT", self.doc))
-                    })
-                    .and_then(Object::as_name)
-                    .ok();
-                let v_obj = annot_dict
-                    .get_deref(b"V", self.doc)
+                let acroform = self
+                    .doc
+                    .catalog()
                     .ok()
-                    .or_else(|| parent.and_then(|p| p.get_deref(b"V", self.doc).ok()));
+                    .and_then(|c| c.get_deref(b"AcroForm", self.doc).ok())
+                    .and_then(|o| o.as_dict().ok());
+                let inherited_field = |key: &[u8]| {
+                    annot_dict
+                        .get_deref(key, self.doc)
+                        .ok()
+                        .or_else(|| parent.and_then(|p| p.get_deref(key, self.doc).ok()))
+                };
+                let ft = inherited_field(b"FT").and_then(|o| o.as_name().ok());
+                let v_obj = inherited_field(b"V");
+                let ff = inherited_field(b"Ff")
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(0);
+                let quadding = inherited_field(b"Q")
+                    .or_else(|| acroform.and_then(|af| af.get_deref(b"Q", self.doc).ok()))
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(0);
+                let da_str = inherited_field(b"DA")
+                    .or_else(|| acroform.and_then(|af| af.get_deref(b"DA", self.doc).ok()))
+                    .and_then(decode_pdf_text_string);
+                let (da_font_size, da_rgb) = da_str
+                    .as_deref()
+                    .map(parse_da_style)
+                    .unwrap_or((None, [15, 23, 42]));
+                let mk = annot_dict
+                    .get_deref(b"MK", self.doc)
+                    .and_then(Object::as_dict)
+                    .ok();
+                let bg_rgb = mk
+                    .and_then(|m| m.get_deref(b"BG", self.doc).ok())
+                    .and_then(|o| o.as_array().ok())
+                    .and_then(|a| parse_color_array(a));
+                let bc_rgb = mk
+                    .and_then(|m| m.get_deref(b"BC", self.doc).ok())
+                    .and_then(|o| o.as_array().ok())
+                    .and_then(|a| parse_color_array(a));
+                let border_w = annot_dict
+                    .get_deref(b"BS", self.doc)
+                    .and_then(Object::as_dict)
+                    .ok()
+                    .and_then(|bs| bs.get_deref(b"W", self.doc).ok())
+                    .and_then(obj_f64)
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 6.0);
+
+                let is_btn = ft == Some(b"Btn");
+                let is_pushbutton = is_btn && (ff & (1 << 16)) != 0;
+                let is_radio = is_btn && !is_pushbutton && (ff & (1 << 15)) != 0;
+
+                // Paint /MK background (/BG) & border (/BC)
+                if is_radio {
+                    let cx = (min_x + max_x) * 0.5;
+                    let cy = (min_y + max_y) * 0.5;
+                    let rx = ((max_x - min_x) * 0.5).max(1.0);
+                    let ry = ((max_y - min_y) * 0.5).max(1.0);
+                    let center = self.geom.page_to_svg.apply(cx, cy);
+                    let fill_attr = bg_rgb
+                        .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+                        .unwrap_or_else(|| "none".to_owned());
+                    let [sr, sg, sb] = bc_rgb.unwrap_or([71, 85, 105]);
+                    let sw = border_w.max(0.75);
+                    let _ = writeln!(
+                        self.body,
+                        r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}" fill="{fill_attr}" stroke="rgb({sr},{sg},{sb})" stroke-width="{sw:.2}"/>"#,
+                        center.0, center.1, rx, ry
+                    );
+                } else if bg_rgb.is_some() || bc_rgb.is_some() || is_pushbutton {
+                    let (p0, p1, p2, p3) = (
+                        self.geom.page_to_svg.apply(min_x, min_y),
+                        self.geom.page_to_svg.apply(max_x, min_y),
+                        self.geom.page_to_svg.apply(max_x, max_y),
+                        self.geom.page_to_svg.apply(min_x, max_y),
+                    );
+                    let fill_attr = bg_rgb
+                        .or_else(|| is_pushbutton.then_some([226, 232, 240]))
+                        .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
+                        .unwrap_or_else(|| "none".to_owned());
+                    let stroke_attr = bc_rgb
+                        .or_else(|| is_pushbutton.then_some([100, 116, 139]))
+                        .filter(|_| border_w > 0.0)
+                        .map(|[r, g, b]| {
+                            format!(r#"rgb({r},{g},{b})" stroke-width="{border_w:.2}"#)
+                        })
+                        .unwrap_or_else(|| "none".to_owned());
+                    let _ = writeln!(
+                        self.body,
+                        r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{fill_attr}" stroke="{stroke_attr}"/>"#,
+                        p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                    );
+                }
+
+                let [tr, tg, tb] = da_rgb;
+                let (anchor, text_x) = match quadding {
+                    1 => ("middle", (min_x + max_x) * 0.5),
+                    2 => ("end", (max_x - 2.0).max(min_x)),
+                    _ => ("start", (min_x + 2.0).min(max_x)),
+                };
+
                 match ft {
-                    Some(b"Tx") | Some(b"Ch") => {
+                    Some(b"Tx") => {
                         if let Some(vo) = v_obj
-                            && let Some(val) = decode_pdf_text_string(vo)
-                            && !val.trim().is_empty()
+                            && let Some(raw_val) = decode_pdf_text_string(vo)
+                            && !raw_val.is_empty()
                         {
-                            let fsz = ((max_y - min_y) * 0.65).clamp(7.0, 13.0);
+                            let is_multiline = (ff & (1 << 12)) != 0;
+                            let is_password = (ff & (1 << 13)) != 0;
+                            let display_val = if is_password {
+                                "\u{2022}".repeat(raw_val.chars().count())
+                            } else {
+                                raw_val
+                            };
+                            if is_multiline {
+                                let fsz = da_font_size
+                                    .filter(|&s| s > 0.5)
+                                    .unwrap_or(10.0)
+                                    .clamp(6.0, 24.0);
+                                let line_h = fsz * 1.25;
+                                let mut cur_y = max_y - fsz - 2.0;
+                                for line in display_val.replace("\r\n", "\n").split(['\n', '\r']) {
+                                    if cur_y < min_y - 1.0 {
+                                        break;
+                                    }
+                                    if !line.is_empty() {
+                                        let pos = self.geom.page_to_svg.apply(text_x, cur_y);
+                                        let _ = writeln!(
+                                            self.body,
+                                            r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" text-anchor="{anchor}" fill="rgb({tr},{tg},{tb})">{}</text>"#,
+                                            pos.0,
+                                            pos.1,
+                                            escape_xml(line)
+                                        );
+                                    }
+                                    cur_y -= line_h;
+                                }
+                            } else if !display_val.trim().is_empty() {
+                                let fsz = da_font_size
+                                    .filter(|&s| s > 0.5)
+                                    .unwrap_or_else(|| ((max_y - min_y) * 0.65).clamp(7.0, 13.0))
+                                    .clamp(6.0, 36.0);
+                                let pos = self
+                                    .geom
+                                    .page_to_svg
+                                    .apply(text_x, min_y + (max_y - min_y) * 0.25);
+                                let _ = writeln!(
+                                    self.body,
+                                    r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" text-anchor="{anchor}" fill="rgb({tr},{tg},{tb})">{}</text>"#,
+                                    pos.0,
+                                    pos.1,
+                                    escape_xml(display_val.trim())
+                                );
+                            }
+                        }
+                    }
+                    Some(b"Ch") => {
+                        let is_combo = (ff & (1 << 17)) != 0;
+                        let selected: Vec<String> = match v_obj {
+                            Some(Object::Array(arr)) => arr
+                                .iter()
+                                .filter_map(|item| {
+                                    let resolved =
+                                        self.doc.dereference(item).map(|(_, o)| o).unwrap_or(item);
+                                    decode_pdf_text_string(resolved)
+                                })
+                                .collect(),
+                            Some(other) => decode_pdf_text_string(other).into_iter().collect(),
+                            None => Vec::new(),
+                        };
+                        let fsz = da_font_size
+                            .filter(|&s| s > 0.5)
+                            .unwrap_or_else(|| {
+                                if is_combo {
+                                    ((max_y - min_y) * 0.65).clamp(7.0, 13.0)
+                                } else {
+                                    10.0
+                                }
+                            })
+                            .clamp(6.0, 24.0);
+                        if !is_combo
+                            && let Some(Object::Array(opt_arr)) = inherited_field(b"Opt")
+                            && !opt_arr.is_empty()
+                        {
+                            // ListBox: render option rows with highlight on selected entries
+                            let line_h = fsz * 1.25;
+                            let mut cur_y = max_y - fsz - 2.0;
+                            for opt in opt_arr.iter().take(64) {
+                                if cur_y < min_y - 1.0 {
+                                    break;
+                                }
+                                let opt_res =
+                                    self.doc.dereference(opt).map(|(_, o)| o).unwrap_or(opt);
+                                let (export_val, display_val) = match opt_res {
+                                    Object::Array(pair) if pair.len() >= 2 => {
+                                        let e =
+                                            decode_pdf_text_string(&pair[0]).unwrap_or_default();
+                                        let d = decode_pdf_text_string(&pair[1])
+                                            .unwrap_or_else(|| e.clone());
+                                        (e, d)
+                                    }
+                                    other => {
+                                        let s = decode_pdf_text_string(other).unwrap_or_default();
+                                        (s.clone(), s)
+                                    }
+                                };
+                                let is_sel = selected
+                                    .iter()
+                                    .any(|s| s == &export_val || s == &display_val);
+                                if is_sel {
+                                    let row_top = (cur_y + fsz).min(max_y);
+                                    let row_bot = (cur_y - fsz * 0.25).max(min_y);
+                                    let (p0, p1, p2, p3) = (
+                                        self.geom.page_to_svg.apply(min_x, row_bot),
+                                        self.geom.page_to_svg.apply(max_x, row_bot),
+                                        self.geom.page_to_svg.apply(max_x, row_top),
+                                        self.geom.page_to_svg.apply(min_x, row_top),
+                                    );
+                                    let _ = writeln!(
+                                        self.body,
+                                        r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="rgb(191,219,254)" stroke="none"/>"#,
+                                        p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                                    );
+                                }
+                                let pos = self.geom.page_to_svg.apply(text_x, cur_y);
+                                let _ = writeln!(
+                                    self.body,
+                                    r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" text-anchor="{anchor}" fill="rgb({tr},{tg},{tb})">{}</text>"#,
+                                    pos.0,
+                                    pos.1,
+                                    escape_xml(display_val.trim())
+                                );
+                                cur_y -= line_h;
+                            }
+                        } else if let Some(first) =
+                            selected.first().filter(|s| !s.trim().is_empty())
+                        {
                             let pos = self
                                 .geom
                                 .page_to_svg
-                                .apply(min_x + 2.0, min_y + (max_y - min_y) * 0.25);
+                                .apply(text_x, min_y + (max_y - min_y) * 0.25);
                             let _ = writeln!(
                                 self.body,
-                                r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" fill="rgb(15,23,42)">{}</text>"#,
+                                r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" text-anchor="{anchor}" fill="rgb({tr},{tg},{tb})">{}</text>"#,
                                 pos.0,
                                 pos.1,
-                                escape_xml(val.trim())
+                                escape_xml(first.trim())
+                            );
+                        }
+                        if is_combo && (max_x - min_x) > 12.0 {
+                            let cx = max_x - 6.0;
+                            let cy = (min_y + max_y) * 0.5;
+                            let p0 = self.geom.page_to_svg.apply(cx - 2.5, cy + 1.5);
+                            let p1 = self.geom.page_to_svg.apply(cx, cy - 1.5);
+                            let p2 = self.geom.page_to_svg.apply(cx + 2.5, cy + 1.5);
+                            let _ = writeln!(
+                                self.body,
+                                r#"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}" fill="none" stroke="rgb(71,85,105)" stroke-width="1.00" stroke-linecap="round"/>"#,
+                                p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
                             );
                         }
                     }
                     Some(b"Btn") => {
-                        let checked = annot_dict
-                            .get_deref(b"AS", self.doc)
-                            .and_then(Object::as_name)
-                            .ok()
-                            .or_else(|| v_obj.and_then(|o| o.as_name().ok()))
-                            .is_some_and(|n| !n.eq_ignore_ascii_case(b"Off"));
-                        if checked {
-                            let p0 = self.geom.page_to_svg.apply(
-                                min_x + (max_x - min_x) * 0.2,
-                                min_y + (max_y - min_y) * 0.5,
-                            );
-                            let p1 = self.geom.page_to_svg.apply(
-                                min_x + (max_x - min_x) * 0.42,
-                                min_y + (max_y - min_y) * 0.22,
-                            );
-                            let p2 = self.geom.page_to_svg.apply(
-                                min_x + (max_x - min_x) * 0.82,
-                                min_y + (max_y - min_y) * 0.78,
-                            );
-                            let _ = writeln!(
-                                self.body,
-                                r#"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}" fill="none" stroke="rgb(15,23,42)" stroke-width="1.50" stroke-linecap="round" stroke-linejoin="round"/>"#,
-                                p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
-                            );
+                        if is_pushbutton {
+                            if let Some(caption) = mk
+                                .and_then(|m| m.get_deref(b"CA", self.doc).ok())
+                                .and_then(decode_pdf_text_string)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                let fsz = da_font_size
+                                    .filter(|&s| s > 0.5)
+                                    .unwrap_or_else(|| ((max_y - min_y) * 0.55).clamp(7.0, 13.0))
+                                    .clamp(6.0, 24.0);
+                                let pos = self.geom.page_to_svg.apply(
+                                    (min_x + max_x) * 0.5,
+                                    min_y + (max_y - min_y - fsz * 0.7) * 0.5,
+                                );
+                                let _ = writeln!(
+                                    self.body,
+                                    r#"<text x="{:.2}" y="{:.2}" font-size="{fsz:.2}" text-anchor="middle" fill="rgb({tr},{tg},{tb})">{}</text>"#,
+                                    pos.0,
+                                    pos.1,
+                                    escape_xml(caption.trim())
+                                );
+                            }
+                        } else {
+                            let checked = annot_dict
+                                .get_deref(b"AS", self.doc)
+                                .and_then(Object::as_name)
+                                .ok()
+                                .or_else(|| v_obj.and_then(|o| o.as_name().ok()))
+                                .is_some_and(|n| !n.eq_ignore_ascii_case(b"Off"));
+                            if checked {
+                                if is_radio {
+                                    let cx = (min_x + max_x) * 0.5;
+                                    let cy = (min_y + max_y) * 0.5;
+                                    let r = ((max_x - min_x).min(max_y - min_y) * 0.26).max(1.2);
+                                    let center = self.geom.page_to_svg.apply(cx, cy);
+                                    let _ = writeln!(
+                                        self.body,
+                                        r#"<circle cx="{:.2}" cy="{:.2}" r="{r:.2}" fill="rgb({tr},{tg},{tb})"/>"#,
+                                        center.0, center.1
+                                    );
+                                } else {
+                                    let p0 = self.geom.page_to_svg.apply(
+                                        min_x + (max_x - min_x) * 0.2,
+                                        min_y + (max_y - min_y) * 0.5,
+                                    );
+                                    let p1 = self.geom.page_to_svg.apply(
+                                        min_x + (max_x - min_x) * 0.42,
+                                        min_y + (max_y - min_y) * 0.22,
+                                    );
+                                    let p2 = self.geom.page_to_svg.apply(
+                                        min_x + (max_x - min_x) * 0.82,
+                                        min_y + (max_y - min_y) * 0.78,
+                                    );
+                                    let _ = writeln!(
+                                        self.body,
+                                        r#"<path d="M{:.2} {:.2} L{:.2} {:.2} L{:.2} {:.2}" fill="none" stroke="rgb({tr},{tg},{tb})" stroke-width="1.50" stroke-linecap="round" stroke-linejoin="round"/>"#,
+                                        p0.0, p0.1, p1.0, p1.1, p2.0, p2.1
+                                    );
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -3178,6 +3536,76 @@ impl<'a> PageRenderer<'a, '_> {
             _ => {}
         }
     }
+}
+
+/// Convert a PDF color array (1-component Gray, 3-component RGB, or 4-component CMYK) to sRGB.
+fn parse_color_array(arr: &[Object]) -> Option<[u8; 3]> {
+    let vals: Vec<f64> = arr.iter().filter_map(obj_f64).collect();
+    match vals.as_slice() {
+        [g] => {
+            let v = unit_to_u8(*g);
+            Some([v, v, v])
+        }
+        [r, g, b] => Some([unit_to_u8(*r), unit_to_u8(*g), unit_to_u8(*b)]),
+        [c, m, y, k] => Some(cmyk_to_srgb(*c, *m, *y, *k)),
+        _ => None,
+    }
+}
+
+/// Parse font size and fill RGB color from an AcroForm `/DA` (Default Appearance) string
+/// (e.g. `"/Helv 11 Tf 0.1 0.2 0.8 rg"` or `"0 g /F1 9 Tf"`).
+fn parse_da_style(da: &str) -> (Option<f64>, [u8; 3]) {
+    let mut font_size: Option<f64> = None;
+    let mut rgb = [15u8, 23, 42];
+    let tokens: Vec<&str> = da.split_whitespace().collect();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        match tok {
+            "Tf" if idx >= 1 => {
+                if let Ok(sz) = tokens[idx - 1].parse::<f64>()
+                    && sz.is_finite()
+                    && sz >= 0.0
+                {
+                    font_size = Some(sz);
+                }
+            }
+            "g" if idx >= 1 => {
+                if let Ok(g) = tokens[idx - 1].parse::<f64>()
+                    && g.is_finite()
+                {
+                    let v = unit_to_u8(g);
+                    rgb = [v, v, v];
+                }
+            }
+            "rg" if idx >= 3 => {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    tokens[idx - 3].parse::<f64>(),
+                    tokens[idx - 2].parse::<f64>(),
+                    tokens[idx - 1].parse::<f64>(),
+                ) && r.is_finite()
+                    && g.is_finite()
+                    && b.is_finite()
+                {
+                    rgb = [unit_to_u8(r), unit_to_u8(g), unit_to_u8(b)];
+                }
+            }
+            "k" if idx >= 4 => {
+                if let (Ok(c), Ok(m), Ok(y), Ok(k)) = (
+                    tokens[idx - 4].parse::<f64>(),
+                    tokens[idx - 3].parse::<f64>(),
+                    tokens[idx - 2].parse::<f64>(),
+                    tokens[idx - 1].parse::<f64>(),
+                ) && c.is_finite()
+                    && m.is_finite()
+                    && y.is_finite()
+                    && k.is_finite()
+                {
+                    rgb = cmyk_to_srgb(c, m, y, k);
+                }
+            }
+            _ => {}
+        }
+    }
+    (font_size, rgb)
 }
 
 fn sanitize_link_uri(raw: &str) -> Option<String> {
@@ -3437,11 +3865,17 @@ fn parse_embedded_fonts<'c>(
 ) -> BTreeMap<ObjectId, EmbeddedFont<'c>> {
     let mut fonts = BTreeMap::new();
     for (&id, bytes) in buffers {
-        // 1. OpenType container (`OTTO` with `CFF ` table) -> extract CFF slice
+        // 1. OpenType container (`OTTO` with `CFF ` or `CFF2` table)
         if let Some(cff_slice) = extract_opentype_cff(bytes)
             && let Some(cff) = CffFont::parse(cff_slice)
         {
             fonts.insert(id, EmbeddedFont::Cff(Box::new(cff)));
+            continue;
+        }
+        if let Some(otf2) = extract_opentype_cff2(bytes)
+            && let Some(cff2) = CffFont::parse_cff2(otf2.cff2, otf2.units_per_em, otf2.hmtx_widths)
+        {
+            fonts.insert(id, EmbeddedFont::Cff(Box::new(cff2)));
             continue;
         }
         // 2. TrueType SFNT (`glyf` + `loca`)

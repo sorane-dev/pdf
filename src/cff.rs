@@ -12,14 +12,15 @@ use std::{collections::BTreeMap, fmt::Write as _};
 
 const MAX_CALL_DEPTH: usize = 12;
 const MAX_CHARSTRING_STEPS: usize = 4096;
-const MAX_STACK: usize = 64;
+const MAX_STACK: usize = 513;
 const MAX_GLYPH_COUNT: usize = 65_536;
 
-/// Parsed CFF 1.0 font capable of rendering glyphs by CID or GID to SVG path data.
+/// Parsed CFF 1.0 or OpenType CFF2 font capable of rendering glyphs by CID or GID to SVG path data.
 #[derive(Debug)]
 pub(crate) struct CffFont<'a> {
     data: &'a [u8],
     is_cid: bool,
+    is_cff2: bool,
     font_matrix: [f64; 6],
     charstrings: CffIndex<'a>,
     global_subrs: CffIndex<'a>,
@@ -27,6 +28,8 @@ pub(crate) struct CffFont<'a> {
     fd_select: FdSelect<'a>,
     fd_privates: Vec<PrivateDict<'a>>,
     top_private: PrivateDict<'a>,
+    vstore_region_counts: Vec<usize>,
+    hmtx_widths: Vec<f64>,
 }
 
 /// Rendered glyph outline in 1000-unit em space (Y-up).
@@ -34,7 +37,7 @@ pub(crate) struct CffFont<'a> {
 pub(crate) struct CffGlyph {
     /// SVG path `d` attribute (empty for whitespace/blank glyphs).
     pub path_d: String,
-    /// Horizontal advance width in 1000-unit em space (if specified in charstring / Private DICT).
+    /// Horizontal advance width in 1000-unit em space (if specified in charstring / Private DICT / `hmtx`).
     pub width: Option<f64>,
 }
 
@@ -62,14 +65,32 @@ impl<'a> CffIndex<'a> {
         if count == 0 {
             return Some((Self::empty(), offset + 2));
         }
+        Self::parse_body(data, offset + 2, count)
+    }
+
+    fn parse_cff2(data: &'a [u8], offset: usize) -> Option<(Self, usize)> {
+        let count_bytes = data.get(offset..offset + 4)?;
+        let count = u32::from_be_bytes([
+            count_bytes[0],
+            count_bytes[1],
+            count_bytes[2],
+            count_bytes[3],
+        ]) as usize;
+        if count == 0 {
+            return Some((Self::empty(), offset + 4));
+        }
+        Self::parse_body(data, offset + 4, count)
+    }
+
+    fn parse_body(data: &'a [u8], off_size_pos: usize, count: usize) -> Option<(Self, usize)> {
         if count > MAX_GLYPH_COUNT {
             return None;
         }
-        let off_size = usize::from(*data.get(offset + 2)?);
+        let off_size = usize::from(*data.get(off_size_pos)?);
         if !(1..=4).contains(&off_size) {
             return None;
         }
-        let offsets_start = offset + 3;
+        let offsets_start = off_size_pos + 1;
         let offsets_len = (count + 1).checked_mul(off_size)?;
         let offsets_end = offsets_start.checked_add(offsets_len)?;
         let offsets = data.get(offsets_start..offsets_end)?;
@@ -122,6 +143,10 @@ enum FdSelect<'a> {
         ranges: Vec<(u16, u8)>,
         sentinel: u16,
     },
+    Format4 {
+        ranges: Vec<(u32, u16)>,
+        sentinel: u32,
+    },
 }
 
 impl<'a> FdSelect<'a> {
@@ -155,6 +180,34 @@ impl<'a> FdSelect<'a> {
                 let sentinel = u16::from_be_bytes([sent_bytes[0], sent_bytes[1]]);
                 Self::Format3 { ranges, sentinel }
             }
+            4 => {
+                let Some(n_bytes) = data.get(offset + 1..offset + 5) else {
+                    return Self::None;
+                };
+                let n_ranges =
+                    u32::from_be_bytes([n_bytes[0], n_bytes[1], n_bytes[2], n_bytes[3]]) as usize;
+                let mut pos = offset + 5;
+                let mut ranges = Vec::with_capacity(n_ranges.min(4096));
+                for _ in 0..n_ranges.min(MAX_GLYPH_COUNT) {
+                    let Some(entry) = data.get(pos..pos + 6) else {
+                        return Self::None;
+                    };
+                    let first = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
+                    let fd = u16::from_be_bytes([entry[4], entry[5]]);
+                    ranges.push((first, fd));
+                    pos += 6;
+                }
+                let Some(sent_bytes) = data.get(pos..pos + 4) else {
+                    return Self::None;
+                };
+                let sentinel = u32::from_be_bytes([
+                    sent_bytes[0],
+                    sent_bytes[1],
+                    sent_bytes[2],
+                    sent_bytes[3],
+                ]);
+                Self::Format4 { ranges, sentinel }
+            }
             _ => Self::None,
         }
     }
@@ -177,6 +230,20 @@ impl<'a> FdSelect<'a> {
                     usize::from(ranges[idx - 1].1)
                 }
             }
+            Self::Format4 { ranges, sentinel } => {
+                let Ok(gid32) = u32::try_from(gid) else {
+                    return 0;
+                };
+                if gid32 >= *sentinel || ranges.is_empty() {
+                    return 0;
+                }
+                let idx = ranges.partition_point(|&(first, _)| first <= gid32);
+                if idx == 0 {
+                    0
+                } else {
+                    usize::from(ranges[idx - 1].1)
+                }
+            }
         }
     }
 }
@@ -186,6 +253,7 @@ struct PrivateDict<'a> {
     local_subrs: CffIndex<'a>,
     default_width_x: f64,
     nominal_width_x: f64,
+    default_vsindex: usize,
 }
 
 impl<'a> Default for PrivateDict<'a> {
@@ -194,12 +262,19 @@ impl<'a> Default for PrivateDict<'a> {
             local_subrs: CffIndex::empty(),
             default_width_x: 0.0,
             nominal_width_x: 0.0,
+            default_vsindex: 0,
         }
     }
 }
 
 impl<'a> PrivateDict<'a> {
-    fn parse(data: &'a [u8], size: usize, offset: usize) -> Self {
+    fn parse(
+        data: &'a [u8],
+        size: usize,
+        offset: usize,
+        is_cff2: bool,
+        vstore_region_counts: &[usize],
+    ) -> Self {
         let Some(slice) = offset
             .checked_add(size)
             .and_then(|end| data.get(offset..end))
@@ -208,7 +283,7 @@ impl<'a> PrivateDict<'a> {
         };
         let mut out = Self::default();
         let mut subrs_rel: Option<usize> = None;
-        for (op, vals) in parse_dict(slice) {
+        for (op, vals) in parse_dict_with_vstore(slice, is_cff2, vstore_region_counts) {
             match op {
                 19 => {
                     if let Some(&v) = vals.first()
@@ -227,17 +302,70 @@ impl<'a> PrivateDict<'a> {
                         out.nominal_width_x = v;
                     }
                 }
+                22 if is_cff2 => {
+                    if let Some(&v) = vals.first()
+                        && v >= 0.0
+                    {
+                        out.default_vsindex = v as usize;
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(rel) = subrs_rel
             && let Some(subr_off) = offset.checked_add(rel)
-            && let Some((idx, _)) = CffIndex::parse(data, subr_off)
         {
-            out.local_subrs = idx;
+            let parsed = if is_cff2 {
+                CffIndex::parse_cff2(data, subr_off)
+            } else {
+                CffIndex::parse(data, subr_off)
+            };
+            if let Some((idx, _)) = parsed {
+                out.local_subrs = idx;
+            }
         }
         out
     }
+}
+
+/// Parse CFF2 VariationStore (`length: u16` prefix + OpenType `ItemVariationStore` format 1)
+/// and return the region index count `K` for each `ItemVariationData` subtable (`vsindex`).
+fn parse_vstore_region_counts(data: &[u8], offset: usize) -> Vec<usize> {
+    // CFF2 VariationStore starts with a 2-byte length preceding the OpenType ItemVariationStore.
+    let ivs_start = match offset.checked_add(2) {
+        Some(p) if p + 8 <= data.len() => p,
+        _ => return Vec::new(),
+    };
+    let Some(hdr) = data.get(ivs_start..ivs_start + 8) else {
+        return Vec::new();
+    };
+    let format = u16::from_be_bytes([hdr[0], hdr[1]]);
+    if format != 1 {
+        return Vec::new();
+    }
+    let data_count = usize::from(u16::from_be_bytes([hdr[6], hdr[7]])).min(256);
+    let mut counts = Vec::with_capacity(data_count);
+    for idx in 0..data_count {
+        let off_pos = ivs_start + 8 + idx * 4;
+        let Some(off_bytes) = data.get(off_pos..off_pos + 4) else {
+            break;
+        };
+        let rel =
+            u32::from_be_bytes([off_bytes[0], off_bytes[1], off_bytes[2], off_bytes[3]]) as usize;
+        if rel == 0 {
+            counts.push(0);
+            continue;
+        }
+        let Some(sub_off) = ivs_start.checked_add(rel) else {
+            counts.push(0);
+            continue;
+        };
+        let region_count = data
+            .get(sub_off + 4..sub_off + 6)
+            .map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
+        counts.push(region_count);
+    }
+    counts
 }
 
 impl<'a> CffFont<'a> {
@@ -341,8 +469,13 @@ impl<'a> CffFont<'a> {
                 if let Some(fd_bytes) = fda_idx.get(i) {
                     for (op, vals) in parse_dict(fd_bytes) {
                         if op == 18 && vals.len() >= 2 && vals[0] >= 0.0 && vals[1] >= 0.0 {
-                            priv_dict =
-                                PrivateDict::parse(data, vals[0] as usize, vals[1] as usize);
+                            priv_dict = PrivateDict::parse(
+                                data,
+                                vals[0] as usize,
+                                vals[1] as usize,
+                                false,
+                                &[],
+                            );
                         }
                     }
                 }
@@ -351,12 +484,13 @@ impl<'a> CffFont<'a> {
         }
 
         let top_private = private_spec
-            .map(|(sz, off)| PrivateDict::parse(data, sz, off))
+            .map(|(sz, off)| PrivateDict::parse(data, sz, off, false, &[]))
             .unwrap_or_default();
 
         Some(Self {
             data,
             is_cid,
+            is_cff2: false,
             font_matrix,
             charstrings,
             global_subrs,
@@ -364,6 +498,128 @@ impl<'a> CffFont<'a> {
             fd_select,
             fd_privates,
             top_private,
+            vstore_region_counts: Vec::new(),
+            hmtx_widths: Vec::new(),
+        })
+    }
+
+    /// Parse an OpenType `CFF2` table (OpenType 1.8+ / PDF 2.0, including Variable Font
+    /// `ItemVariationStore` default instance evaluation with `vsindex` / `blend`).
+    pub(crate) fn parse_cff2(
+        data: &'a [u8],
+        units_per_em: u16,
+        hmtx_widths: Vec<f64>,
+    ) -> Option<Self> {
+        if data.len() < 5 || data[0] != 2 {
+            return None;
+        }
+        let hdr_size = usize::from(data[2]);
+        let top_dict_len = usize::from(u16::from_be_bytes([data[3], data[4]]));
+        let top_dict_end = hdr_size.checked_add(top_dict_len)?;
+        if hdr_size < 5 || top_dict_end > data.len() {
+            return None;
+        }
+        let top_dict_bytes = data.get(hdr_size..top_dict_end)?;
+        let (global_subrs, _) = CffIndex::parse_cff2(data, top_dict_end)?;
+
+        let inv_upm = if units_per_em > 0 {
+            1.0 / f64::from(units_per_em)
+        } else {
+            0.001
+        };
+        let mut font_matrix = [inv_upm, 0.0, 0.0, inv_upm, 0.0, 0.0];
+        let mut charstrings_off: Option<usize> = None;
+        let mut fd_array_off: Option<usize> = None;
+        let mut fd_select_off: Option<usize> = None;
+        let mut vstore_off: Option<usize> = None;
+
+        for (op, vals) in parse_dict_with_vstore(top_dict_bytes, true, &[]) {
+            match op {
+                17 => {
+                    if let Some(&v) = vals.first()
+                        && v >= 0.0
+                    {
+                        charstrings_off = Some(v as usize);
+                    }
+                }
+                24 => {
+                    if let Some(&v) = vals.first()
+                        && v >= 0.0
+                    {
+                        vstore_off = Some(v as usize);
+                    }
+                }
+                0x0C07 => {
+                    if vals.len() >= 6 {
+                        font_matrix = [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]];
+                    }
+                }
+                0x0C24 => {
+                    if let Some(&v) = vals.first()
+                        && v >= 0.0
+                    {
+                        fd_array_off = Some(v as usize);
+                    }
+                }
+                0x0C25 => {
+                    if let Some(&v) = vals.first()
+                        && v >= 0.0
+                    {
+                        fd_select_off = Some(v as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let vstore_region_counts = vstore_off
+            .map(|off| parse_vstore_region_counts(data, off))
+            .unwrap_or_default();
+
+        let (charstrings, _) = CffIndex::parse_cff2(data, charstrings_off?)?;
+        let num_glyphs = charstrings.count;
+
+        let fd_select = fd_select_off
+            .map(|off| FdSelect::parse(data, off, num_glyphs))
+            .unwrap_or(FdSelect::None);
+
+        let mut fd_privates = Vec::new();
+        if let Some(fda_off) = fd_array_off
+            && let Some((fda_idx, _)) = CffIndex::parse_cff2(data, fda_off)
+        {
+            for i in 0..fda_idx.count {
+                let mut priv_dict = PrivateDict::default();
+                if let Some(fd_bytes) = fda_idx.get(i) {
+                    for (op, vals) in parse_dict_with_vstore(fd_bytes, true, &vstore_region_counts)
+                    {
+                        if op == 18 && vals.len() >= 2 && vals[0] >= 0.0 && vals[1] >= 0.0 {
+                            priv_dict = PrivateDict::parse(
+                                data,
+                                vals[0] as usize,
+                                vals[1] as usize,
+                                true,
+                                &vstore_region_counts,
+                            );
+                        }
+                    }
+                }
+                fd_privates.push(priv_dict);
+            }
+        }
+
+        Some(Self {
+            data,
+            is_cid: false,
+            is_cff2: true,
+            font_matrix,
+            charstrings,
+            global_subrs,
+            cid_to_gid: BTreeMap::new(),
+            fd_select,
+            fd_privates,
+            top_private: PrivateDict::default(),
+            vstore_region_counts,
+            hmtx_widths,
         })
     }
 
@@ -394,7 +650,7 @@ impl<'a> CffFont<'a> {
     /// Render glyph `gid` to an SVG path normalized to 1000-unit em coordinates (Y-up).
     pub(crate) fn render_gid(&self, gid: usize) -> Option<CffGlyph> {
         let cs = self.charstrings.get(gid)?;
-        let private = if self.is_cid && !self.fd_privates.is_empty() {
+        let private = if !self.fd_privates.is_empty() && (self.is_cid || self.is_cff2) {
             let fd_idx = self.fd_select.lookup(gid);
             self.fd_privates.get(fd_idx).unwrap_or(&self.top_private)
         } else {
@@ -412,8 +668,11 @@ impl<'a> CffFont<'a> {
             stack: Vec::with_capacity(32),
             transients: [0.0; 32],
             stems: 0,
-            has_width: false,
+            has_width: self.is_cff2,
             width: None,
+            is_cff2: self.is_cff2,
+            vsindex: private.default_vsindex,
+            vstore_region_counts: &self.vstore_region_counts,
             cur_x: 0.0,
             cur_y: 0.0,
             path_open: false,
@@ -426,9 +685,16 @@ impl<'a> CffFont<'a> {
             vm.path.push('Z');
         }
         let _ = self.data.len();
+        let hmtx_w = self.hmtx_widths.get(gid).copied().or_else(|| {
+            if self.is_cff2 {
+                self.hmtx_widths.last().copied()
+            } else {
+                None
+            }
+        });
         Some(CffGlyph {
             path_d: vm.path,
-            width: vm.width.or(if private.default_width_x > 0.0 {
+            width: vm.width.or(hmtx_w).or(if private.default_width_x > 0.0 {
                 Some(private.default_width_x * scale_x)
             } else {
                 None
@@ -503,12 +769,32 @@ fn parse_cid_charset(
 }
 
 fn parse_dict(bytes: &[u8]) -> Vec<(u16, Vec<f64>)> {
+    parse_dict_with_vstore(bytes, false, &[])
+}
+
+fn parse_dict_with_vstore(
+    bytes: &[u8],
+    is_cff2: bool,
+    vstore_region_counts: &[usize],
+) -> Vec<(u16, Vec<f64>)> {
     let mut entries = Vec::new();
-    let mut operands = Vec::new();
+    let mut operands: Vec<f64> = Vec::new();
+    let mut vsindex = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b0 = bytes[i];
-        if b0 <= 21 {
+        if is_cff2 && b0 == 23 {
+            // CFF2 DICT blend operator: pops N and N*K deltas, leaving N base values on operands
+            if let Some(n_f) = operands.pop() {
+                let n = (n_f.max(0.0) as usize).min(MAX_STACK);
+                let k = vstore_region_counts.get(vsindex).copied().unwrap_or(0);
+                let delta_count = n.saturating_mul(k);
+                if operands.len() >= n.saturating_add(delta_count) {
+                    operands.truncate(operands.len() - delta_count);
+                }
+            }
+            i += 1;
+        } else if b0 <= 21 || (is_cff2 && (22..=27).contains(&b0)) {
             if b0 == 12 {
                 if let Some(&b1) = bytes.get(i + 1) {
                     let op = 0x0C00u16 | u16::from(b1);
@@ -518,7 +804,15 @@ fn parse_dict(bytes: &[u8]) -> Vec<(u16, Vec<f64>)> {
                     break;
                 }
             } else {
-                entries.push((u16::from(b0), std::mem::take(&mut operands)));
+                let vals = std::mem::take(&mut operands);
+                if is_cff2
+                    && b0 == 22
+                    && let Some(&v) = vals.first()
+                    && v >= 0.0
+                {
+                    vsindex = v as usize;
+                }
+                entries.push((u16::from(b0), vals));
                 i += 1;
             }
         } else if b0 == 28 {
@@ -608,6 +902,9 @@ struct Type2Vm<'a> {
     stems: usize,
     has_width: bool,
     width: Option<f64>,
+    is_cff2: bool,
+    vsindex: usize,
+    vstore_region_counts: &'a [usize],
     cur_x: f64,
     cur_y: f64,
     path_open: bool,
@@ -824,6 +1121,32 @@ impl<'a> Type2Vm<'a> {
                     self.stack.clear();
                     self.finished = true;
                     return;
+                }
+                // CFF2 vsindex
+                15 if self.is_cff2 => {
+                    if let Some(v) = self.stack.pop()
+                        && v >= 0.0
+                    {
+                        self.vsindex = v as usize;
+                    }
+                    self.stack.clear();
+                    i += 1;
+                }
+                // CFF2 blend (evaluates default instance by consuming N*K deltas, leaving N base operands)
+                16 if self.is_cff2 => {
+                    if let Some(n_f) = self.stack.pop() {
+                        let n = (n_f.max(0.0) as usize).min(MAX_STACK);
+                        let k = self
+                            .vstore_region_counts
+                            .get(self.vsindex)
+                            .copied()
+                            .unwrap_or(0);
+                        let delta_count = n.saturating_mul(k);
+                        if self.stack.len() >= n.saturating_add(delta_count) {
+                            self.stack.truncate(self.stack.len() - delta_count);
+                        }
+                    }
+                    i += 1;
                 }
                 // rmoveto
                 21 => {

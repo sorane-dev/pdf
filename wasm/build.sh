@@ -34,7 +34,7 @@ cat > "$scratch/package.json" <<EOF
 {
   "name": "@sorane/pdf",
   "version": "${version:-0.1.0}",
-  "description": "Clean-room pure-Rust PDF inspector, Strict-CSP-safe PDF-to-SVG renderer (CFF/CCITT/Adobe-Japan1/Shading/Indexed), security auditor, CDR disarmer, PDF/A-3 embedder, and PAdES B-B/T/LT/LTA verifier & WebCrypto signer compiled to WebAssembly",
+  "description": "Clean-room pure-Rust PDF 1.4-2.0 stack (inspect, Tagged PDF, AES-256, Strict-CSP SVG renderer with CFF/CFF2/TTF/Type1/Type3/JPX/JBIG2/CCITT/Shading/Patterns/AcroForm, audit, CDR, PDF/A-3, PAdES) compiled to WebAssembly",
   "homepage": "https://sorane.dev",
   "repository": {
     "type": "git",
