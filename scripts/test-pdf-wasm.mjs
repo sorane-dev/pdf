@@ -37,7 +37,14 @@ if (compact) {
 }
 
 const pdfMod = await import(pathToFileURL(loaderPath).href);
-const opts = { variant };
+const wasmSha384 = await pdfMod.computeBytesSha384Sri(wasmBytes);
+assert.match(wasmSha384, /^sha384-[A-Za-z0-9+/]{64}$/);
+await pdfMod.verifyBytesSha384(wasmBytes, wasmSha384, "sorane_pdf_bg.wasm");
+await assert.rejects(
+  () => pdfMod.initPdf({ variant, wasmBytes, wasmIntegrity: `sha384-${"A".repeat(64)}` }),
+  /SHA-384 integrity mismatch/,
+);
+const opts = { variant, wasmIntegrity: wasmSha384 };
 
 // Build a minimal valid single-page PDF with an Axial Shading (ShadingType 2)
 function buildMinimalPdfBytes() {
