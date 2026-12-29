@@ -13,6 +13,7 @@ pub mod audit;
 mod ccitt;
 mod cff;
 mod cmap;
+mod color;
 pub mod disarm;
 pub mod embed;
 pub mod error;
@@ -24,11 +25,13 @@ pub mod pades;
 pub mod pades_sign;
 pub mod render;
 mod text;
+mod ttf;
 mod util;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub mod wasm;
 #[doc(hidden)]
 pub mod wasm_bridge;
+mod xmp;
 
 pub use audit::{
     PdfAuditOptions, PdfAuditSeverity, PdfFindingCode, PdfSecurityAuditReport, PdfSecurityFinding,
@@ -44,7 +47,7 @@ pub use embed::{
 };
 pub use error::PdfError;
 pub use inspect::{
-    PdfEmbeddedFile, PdfInspection, inspect_and_render_first_page, inspect_pdf,
+    PdfEmbeddedFile, PdfInspection, PdfOutlineItem, inspect_and_render_first_page, inspect_pdf,
     render_pdf_page_svg, render_pdf_pages_html, render_pdf_pages_svg,
 };
 #[cfg(feature = "pades")]
@@ -59,3 +62,4 @@ pub use pades_sign::{
     prepare_pdf_doc_timestamp, sign_pdf_pades,
 };
 pub use render::PdfRenderedPage;
+pub use xmp::PdfAConformance;

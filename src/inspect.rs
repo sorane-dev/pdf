@@ -3,9 +3,12 @@
 //! Pure-Rust PDF document inspection, XMP & embedded file extraction (Factur-X / ZUGFeRD /
 //! hybrid PDF/A-3), bounded text extraction, and Strict-CSP-safe SVG/HTML page rendering.
 
-use std::fmt::Write as _;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
-use lopdf::{Document, LoadOptions, Object};
+use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -14,6 +17,7 @@ use crate::{
     render::{self, PdfRenderedPage},
     text,
     util::{escape_xml, looks_like_xml, truncate_chars},
+    xmp::{self, PdfAConformance},
 };
 
 const MAX_PDF_INSPECT_BYTES: usize = 32 * 1024 * 1024;
@@ -21,7 +25,23 @@ const MAX_PDF_STREAM_BYTES: usize = 24 * 1024 * 1024;
 const MAX_EMBEDDED_FILES: usize = 32;
 const MAX_TEXT_PAGES: usize = 64;
 const MAX_TOTAL_TEXT_CHARS: usize = 262_144;
+const MAX_OUTLINE_ITEMS: usize = 512;
+const MAX_OUTLINE_DEPTH: usize = 8;
 const PT_TO_MM: f64 = 25.4 / 72.0;
+
+/// Bookmark / document outline entry extracted from `/Catalog /Outlines` (ISO 32000-1 §12.3.3).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfOutlineItem {
+    /// Human-readable outline title (`/Title`).
+    pub title: String,
+    /// Optional 1-based target page number resolved from `/Dest` or `/A /GoTo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_number: Option<u32>,
+    /// Child outline items.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<PdfOutlineItem>,
+}
 
 /// Embedded file attachment extracted from a PDF (`/Names /EmbeddedFiles` or `/Filespec`).
 #[non_exhaustive]
@@ -35,6 +55,9 @@ pub struct PdfEmbeddedFile {
     /// Optional description (`/Desc`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional ISO 19005-3 / PDF 2.0 `/AFRelationship` value (e.g. `"Alternative"`, `"Data"`, `"Source"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub af_relationship: Option<String>,
     /// Uncompressed file size in bytes.
     pub size_bytes: usize,
     /// `true` when the embedded payload appears to be XML (e.g. Factur-X / ZUGFeRD / JP PINT).
@@ -61,30 +84,42 @@ pub struct PdfInspection {
     pub page_count: usize,
     /// Whether an `/Encrypt` dictionary is present.
     pub encrypted: bool,
-    /// Document title from `/Info /Title`.
+    /// Declared ISO 19005 PDF/A conformance parsed from XMP `pdfaid:*`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdfa_conformance: Option<PdfAConformance>,
+    /// Document natural language tag from `/Catalog /Lang` (e.g. `"ja-JP"`, `"en-US"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Document title from `/Info /Title` or XMP `dc:title` (PDF/A-4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// Document author from `/Info /Author`.
+    /// Document author from `/Info /Author` or XMP `dc:creator` (PDF/A-4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// Document subject from `/Info /Subject`.
+    /// Document subject from `/Info /Subject` or XMP `dc:description` (PDF/A-4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
-    /// Creating application from `/Info /Creator`.
+    /// Creating application from `/Info /Creator` or XMP `xmp:CreatorTool`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creator: Option<String>,
-    /// PDF producer from `/Info /Producer`.
+    /// PDF producer from `/Info /Producer` or XMP `pdf:Producer`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer: Option<String>,
-    /// Creation date from `/Info /CreationDate`, formatted for display.
+    /// Creation date from `/Info /CreationDate` or XMP `xmp:CreateDate`, formatted for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub creation_date: Option<String>,
-    /// Modification date from `/Info /ModDate`, formatted for display.
+    /// Modification date from `/Info /ModDate` or XMP `xmp:ModifyDate`, formatted for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mod_date: Option<String>,
     /// Raw XMP metadata XML extracted from `/Catalog /Metadata`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xmp_metadata_xml: Option<String>,
+    /// Declared `/Catalog /OutputIntents` descriptions (e.g. `"GTS_PDFA1 (sRGB IEC61966-2.1)"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_intents: Vec<String>,
+    /// Document outline / bookmark tree extracted from `/Catalog /Outlines`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outlines: Vec<PdfOutlineItem>,
     /// Page dimensions `(width_mm, height_mm)` for each page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_sizes_mm: Vec<(f64, f64)>,
@@ -172,27 +207,49 @@ fn inspect_loaded_pdf(doc: &Document) -> PdfInspection {
     let catalog = doc.catalog().ok();
     let has_dss = catalog.is_some_and(|c| c.has(b"DSS"));
 
-    // Extract XMP metadata XML
+    // Extract XMP metadata XML & parse PDF/A conformance + fallback metadata (PDF/A-4)
     let xmp_metadata_xml = catalog
         .and_then(|c| c.get_deref(b"Metadata", doc).ok())
         .and_then(|o| o.as_stream().ok())
         .and_then(|s| s.decompressed_content_with_limit(2 * 1024 * 1024).ok())
         .and_then(|raw| String::from_utf8(raw).ok())
         .filter(|s| s.contains('<'));
+    let xmp_parsed = xmp_metadata_xml
+        .as_deref()
+        .map(xmp::parse_xmp_metadata)
+        .unwrap_or_default();
+    if xmp_parsed.pdfa.is_some() && encrypted {
+        diagnostics
+            .push("PDF/A 準拠を宣言していますが暗号化辞書 (/Encrypt) が含まれています。".into());
+    }
+
+    let language = catalog
+        .and_then(|c| c.get_deref(b"Lang", doc).ok())
+        .and_then(|o| lopdf::decode_text_string(o).ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let output_intents = catalog
+        .map(|c| extract_output_intents(doc, c))
+        .unwrap_or_default();
 
     // Pages: sizes + bounded text extraction
     let pages = doc.get_pages();
     let page_count = pages.len();
+    let page_id_to_num: BTreeMap<ObjectId, u32> =
+        pages.iter().map(|(&num, &id)| (id, num)).collect();
+    let outlines = catalog
+        .map(|c| extract_outlines(doc, c, &page_id_to_num))
+        .unwrap_or_default();
+
     let mut page_sizes_mm = Vec::with_capacity(page_count.min(256));
     let mut page_texts = Vec::with_capacity(page_count.min(MAX_TEXT_PAGES));
     let mut total_chars = 0usize;
 
     for &page_id in pages.values() {
-        if page_sizes_mm.len() < 256
-            && let Some((x0, y0, x1, y1)) = render::page_media_box(doc, page_id)
-        {
-            let w_mm = (((x1 - x0).abs() * PT_TO_MM) * 10.0).round() / 10.0;
-            let h_mm = (((y1 - y0).abs() * PT_TO_MM) * 10.0).round() / 10.0;
+        if page_sizes_mm.len() < 256 {
+            let geom = render::page_geometry(doc, page_id);
+            let w_mm = ((geom.width_pt * PT_TO_MM) * 10.0).round() / 10.0;
+            let h_mm = ((geom.height_pt * PT_TO_MM) * 10.0).round() / 10.0;
             page_sizes_mm.push((w_mm, h_mm));
         }
         if page_texts.len() < MAX_TEXT_PAGES && total_chars < MAX_TOTAL_TEXT_CHARS {
@@ -234,14 +291,22 @@ fn inspect_loaded_pdf(doc: &Document) -> PdfInspection {
         version: doc.version.clone(),
         page_count,
         encrypted,
-        title: info_str(b"Title"),
-        author: info_str(b"Author"),
-        subject: info_str(b"Subject"),
-        creator: info_str(b"Creator"),
-        producer: info_str(b"Producer"),
-        creation_date: info_str(b"CreationDate").map(|s| format_pdf_date(&s)),
-        mod_date: info_str(b"ModDate").map(|s| format_pdf_date(&s)),
+        pdfa_conformance: xmp_parsed.pdfa,
+        language,
+        title: info_str(b"Title").or(xmp_parsed.title),
+        author: info_str(b"Author").or(xmp_parsed.author),
+        subject: info_str(b"Subject").or(xmp_parsed.subject),
+        creator: info_str(b"Creator").or(xmp_parsed.creator),
+        producer: info_str(b"Producer").or(xmp_parsed.producer),
+        creation_date: info_str(b"CreationDate")
+            .map(|s| format_pdf_date(&s))
+            .or(xmp_parsed.creation_date),
+        mod_date: info_str(b"ModDate")
+            .map(|s| format_pdf_date(&s))
+            .or(xmp_parsed.mod_date),
         xmp_metadata_xml,
+        output_intents,
+        outlines,
         page_sizes_mm,
         page_texts,
         embedded_files,
@@ -276,32 +341,47 @@ pub fn render_pdf_page_svg(bytes: &[u8], page_number: u32) -> Result<PdfRendered
 }
 
 /// Render a standalone Strict-CSP-safe HTML document containing all pure-Rust SVG pages
-/// followed by structured metadata and extracted text (works on 100% of browsers regardless
-/// of native PDF plugin support).
+/// followed by structured metadata, bookmarks, associated files, and extracted text (works on
+/// 100% of browsers regardless of native PDF plugin support).
 pub fn render_pdf_pages_html(info: &PdfInspection, pages: &[PdfRenderedPage]) -> String {
     let title = info
         .title
         .as_deref()
         .unwrap_or("PDF 文書（純 Rust ページ描画）");
-    let mut html = String::with_capacity(pages.iter().map(|p| p.svg.len()).sum::<usize>() + 2048);
+    let html_lang = info
+        .language
+        .as_deref()
+        .and_then(sanitize_html_lang)
+        .unwrap_or("ja");
+    let mut html = String::with_capacity(pages.iter().map(|p| p.svg.len()).sum::<usize>() + 2560);
     let _ = writeln!(
         html,
-        r#"<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>{}</title><style>
+        r#"<!doctype html><html lang="{html_lang}"><head><meta charset="utf-8"><title>{}</title><style>
 body{{margin:0;padding:18px;background:#e2e8f0;color:#0f172a;font-family:"Bunsen Mincho","Hiragino Sans","Yu Gothic",sans-serif;}}
 .pdf-toolbar{{max-width:900px;margin:0 auto 14px;padding:10px 14px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;}}
+.pdf-badge{{display:inline-block;padding:2px 8px;border-radius:999px;background:#e0f2fe;color:#0369a1;font-weight:600;font-size:12px;margin-left:6px;}}
+.pdf-outlines,.pdf-meta{{max-width:900px;margin:0 auto 18px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:14px 16px;font-size:13px;}}
+.pdf-outlines h2,.pdf-meta h2{{margin:0 0 8px;font-size:15px;}}
+.pdf-outlines ul{{margin:4px 0;padding-left:18px;}}
+.pdf-outlines a{{color:#0369a1;text-decoration:none;}}
+.pdf-outlines a:hover{{text-decoration:underline;}}
 .pdf-page-sheet{{max-width:900px;margin:0 auto 18px;background:#fff;border:1px solid #cbd5e1;border-radius:6px;box-shadow:0 2px 8px rgba(15,23,42,.08);overflow:hidden;}}
 .pdf-page-cap{{padding:6px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-size:12px;color:#475569;display:flex;justify-content:space-between;}}
 .pdf-page-svg svg{{display:block;width:100%;height:auto;}}
-.pdf-meta{{max-width:900px;margin:0 auto 18px;background:#fff;border:1px solid #cbd5e1;border-radius:8px;padding:14px 16px;font-size:13px;}}
-.pdf-meta h2{{margin:0 0 8px;font-size:15px;}}
 .pdf-meta pre{{white-space:pre-wrap;word-break:break-word;background:#f8fafc;padding:10px;border-radius:6px;border:1px solid #e2e8f0;max-height:240px;overflow:auto;font-size:12px;}}
-@media print{{body{{background:#fff;padding:0;}}.pdf-toolbar,.pdf-page-cap,.pdf-meta{{display:none;}}.pdf-page-sheet{{box-shadow:none;border:none;margin:0;page-break-after:always;}}}}
+.bm-multiply{{mix-blend-mode:multiply;}}.bm-screen{{mix-blend-mode:screen;}}.bm-overlay{{mix-blend-mode:overlay;}}.bm-darken{{mix-blend-mode:darken;}}.bm-lighten{{mix-blend-mode:lighten;}}.bm-color-dodge{{mix-blend-mode:color-dodge;}}.bm-color-burn{{mix-blend-mode:color-burn;}}.bm-hard-light{{mix-blend-mode:hard-light;}}.bm-soft-light{{mix-blend-mode:soft-light;}}.bm-difference{{mix-blend-mode:difference;}}.bm-exclusion{{mix-blend-mode:exclusion;}}.bm-hue{{mix-blend-mode:hue;}}.bm-saturation{{mix-blend-mode:saturation;}}.bm-color{{mix-blend-mode:color;}}.bm-luminosity{{mix-blend-mode:luminosity;}}
+@media print{{body{{background:#fff;padding:0;}}.pdf-toolbar,.pdf-outlines,.pdf-page-cap,.pdf-meta{{display:none;}}.pdf-page-sheet{{box-shadow:none;border:none;margin:0;page-break-after:always;}}}}
 </style></head><body>"#,
         escape_xml(title)
     );
+    let pdfa_badge = info
+        .pdfa_conformance
+        .as_ref()
+        .map(|p| format!(r#"<span class="pdf-badge">{}</span>"#, escape_xml(&p.label)))
+        .unwrap_or_default();
     let _ = writeln!(
         html,
-        r#"<div class="pdf-toolbar"><strong>{}</strong><span>PDF {} · 全 {} ページ（純 Rust ベクター/SVG 描画{}）</span></div>"#,
+        r#"<div class="pdf-toolbar"><div><strong>{}</strong>{pdfa_badge}</div><span>PDF {} · 全 {} ページ（純 Rust ベクター/SVG 描画{}）</span></div>"#,
         escape_xml(title),
         escape_xml(&info.version),
         info.page_count,
@@ -319,6 +399,14 @@ body{{margin:0;padding:18px;background:#e2e8f0;color:#0f172a;font-family:"Bunsen
         }
     );
 
+    if !info.outlines.is_empty() {
+        html.push_str(
+            r#"<nav class="pdf-outlines" aria-label="Document Outlines"><h2>目次（しおり）</h2>"#,
+        );
+        render_outline_list_html(&mut html, &info.outlines);
+        html.push_str("</nav>\n");
+    }
+
     for page in pages {
         let w_mm = page.width_pt * PT_TO_MM;
         let h_mm = page.height_pt * PT_TO_MM;
@@ -329,9 +417,34 @@ body{{margin:0;padding:18px;background:#e2e8f0;color:#0f172a;font-family:"Bunsen
         };
         let _ = writeln!(
             html,
-            r#"<section class="pdf-page-sheet"><div class="pdf-page-cap"><span>ページ {} / {}</span><span>{w_mm:.0}×{h_mm:.0} mm{diag_note}</span></div><div class="pdf-page-svg">{}</div></section>"#,
-            page.page_number, info.page_count, page.svg
+            r#"<section id="pdf-page-{}" class="pdf-page-sheet"><div class="pdf-page-cap"><span>ページ {} / {}</span><span>{w_mm:.0}×{h_mm:.0} mm{diag_note}</span></div><div class="pdf-page-svg">{}</div></section>"#,
+            page.page_number, page.page_number, info.page_count, page.svg
         );
+    }
+
+    if !info.embedded_files.is_empty() {
+        html.push_str(
+            r#"<section class="pdf-meta"><h2>関連ファイル / 添付ファイル (/AF)</h2><ul>"#,
+        );
+        for ef in &info.embedded_files {
+            let rel = ef
+                .af_relationship
+                .as_deref()
+                .map(|r| format!(" [{}]", escape_xml(r)))
+                .unwrap_or_default();
+            let mime = ef
+                .mime_type
+                .as_deref()
+                .map(|m| format!(" · {}", escape_xml(m)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                html,
+                r#"<li><strong>{}</strong>{rel}{mime} · {} bytes</li>"#,
+                escape_xml(&ef.name),
+                ef.size_bytes
+            );
+        }
+        html.push_str("</ul></section>");
     }
 
     // Append extracted text summary section for accessibility, search, and fallback reading
@@ -361,9 +474,168 @@ body{{margin:0;padding:18px;background:#e2e8f0;color:#0f172a;font-family:"Bunsen
     html
 }
 
+fn sanitize_html_lang(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 35 {
+        return None;
+    }
+    trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        .then_some(trimmed)
+}
+
+fn render_outline_list_html(out: &mut String, items: &[PdfOutlineItem]) {
+    if items.is_empty() {
+        return;
+    }
+    out.push_str("<ul>");
+    for item in items {
+        out.push_str("<li>");
+        if let Some(pnum) = item.page_number {
+            let _ = write!(
+                out,
+                r##"<a href="#pdf-page-{pnum}">{} (p.{pnum})</a>"##,
+                escape_xml(&item.title)
+            );
+        } else {
+            out.push_str(&escape_xml(&item.title));
+        }
+        render_outline_list_html(out, &item.children);
+        out.push_str("</li>");
+    }
+    out.push_str("</ul>");
+}
+
+fn extract_output_intents(doc: &Document, catalog: &Dictionary) -> Vec<String> {
+    let Ok(arr) = catalog
+        .get_deref(b"OutputIntents", doc)
+        .and_then(Object::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(16) {
+        let Ok((_, Object::Dictionary(dict))) = doc.dereference(item) else {
+            continue;
+        };
+        let subtype = dict
+            .get_deref(b"S", doc)
+            .and_then(Object::as_name)
+            .ok()
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .unwrap_or_else(|| "OutputIntent".to_owned());
+        let info = dict
+            .get_deref(b"OutputConditionIdentifier", doc)
+            .or_else(|_| dict.get_deref(b"Info", doc))
+            .or_else(|_| dict.get_deref(b"OutputCondition", doc))
+            .ok()
+            .and_then(|o| lopdf::decode_text_string(o).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match info {
+            Some(label) => out.push(format!("{subtype} ({label})")),
+            None => out.push(subtype),
+        }
+    }
+    out
+}
+
+fn extract_outlines(
+    doc: &Document,
+    catalog: &Dictionary,
+    page_id_to_num: &BTreeMap<ObjectId, u32>,
+) -> Vec<PdfOutlineItem> {
+    let Ok(outlines_dict) = catalog
+        .get_deref(b"Outlines", doc)
+        .and_then(Object::as_dict)
+    else {
+        return Vec::new();
+    };
+    let Ok(first_ref) = outlines_dict.get(b"First").and_then(Object::as_reference) else {
+        return Vec::new();
+    };
+    let mut visited = BTreeSet::new();
+    let mut count = 0usize;
+    walk_outline_siblings(doc, first_ref, page_id_to_num, 0, &mut visited, &mut count)
+}
+
+fn walk_outline_siblings(
+    doc: &Document,
+    first_id: ObjectId,
+    page_id_to_num: &BTreeMap<ObjectId, u32>,
+    depth: usize,
+    visited: &mut BTreeSet<ObjectId>,
+    count: &mut usize,
+) -> Vec<PdfOutlineItem> {
+    if depth > MAX_OUTLINE_DEPTH || *count >= MAX_OUTLINE_ITEMS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut current = Some(first_id);
+    while let Some(id) = current {
+        if *count >= MAX_OUTLINE_ITEMS || !visited.insert(id) {
+            break;
+        }
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        let title = dict
+            .get_deref(b"Title", doc)
+            .ok()
+            .and_then(|o| lopdf::decode_text_string(o).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let page_number = resolve_outline_page_number(doc, dict, page_id_to_num);
+        let children = dict
+            .get(b"First")
+            .and_then(Object::as_reference)
+            .ok()
+            .map(|child_id| {
+                walk_outline_siblings(doc, child_id, page_id_to_num, depth + 1, visited, count)
+            })
+            .unwrap_or_default();
+        if let Some(title) = title {
+            *count += 1;
+            out.push(PdfOutlineItem {
+                title,
+                page_number,
+                children,
+            });
+        }
+        current = dict.get(b"Next").and_then(Object::as_reference).ok();
+    }
+    out
+}
+
+fn resolve_outline_page_number(
+    doc: &Document,
+    outline_dict: &Dictionary,
+    page_id_to_num: &BTreeMap<ObjectId, u32>,
+) -> Option<u32> {
+    let dest_obj = outline_dict.get_deref(b"Dest", doc).ok().or_else(|| {
+        let action = outline_dict
+            .get_deref(b"A", doc)
+            .and_then(Object::as_dict)
+            .ok()?;
+        let is_goto = action
+            .get_deref(b"S", doc)
+            .and_then(Object::as_name)
+            .is_ok_and(|s| s == b"GoTo");
+        if is_goto {
+            action.get_deref(b"D", doc).ok()
+        } else {
+            None
+        }
+    })?;
+    let arr = dest_obj.as_array().ok()?;
+    let page_ref = arr.first()?.as_reference().ok()?;
+    page_id_to_num.get(&page_ref).copied()
+}
+
 fn extract_embedded_files(doc: &Document) -> Vec<PdfEmbeddedFile> {
     let mut out = Vec::new();
-    let mut seen_names = std::collections::BTreeSet::new();
+    let mut seen_names = BTreeSet::new();
     for obj in doc.objects.values() {
         if out.len() >= MAX_EMBEDDED_FILES {
             break;
@@ -402,6 +674,12 @@ fn extract_embedded_files(doc: &Document) -> Vec<PdfEmbeddedFile> {
             .and_then(|o| lopdf::decode_text_string(o).ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let af_relationship = dict
+            .get_deref(b"AFRelationship", doc)
+            .and_then(Object::as_name)
+            .ok()
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .filter(|s| !s.is_empty());
         let mime_type = stream
             .dict
             .get_deref(b"Subtype", doc)
@@ -428,6 +706,7 @@ fn extract_embedded_files(doc: &Document) -> Vec<PdfEmbeddedFile> {
             name,
             mime_type,
             description,
+            af_relationship,
             size_bytes,
             is_xml,
             sha256,
