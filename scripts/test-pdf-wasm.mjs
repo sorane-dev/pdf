@@ -90,7 +90,7 @@ assert.equal(pagesWithPw.length, 1);
 
 const html = await pdfMod.renderPdfPagesHtml(samplePdf, { ...opts, password: "" });
 assert.ok(html.includes("<svg"));
-assert.ok(html.includes("Page i"), "expected logical page label in HTML caption");
+assert.ok(html.includes("ページ 1 (i)"), "expected logical page label in HTML caption");
 
 // 3. Static security audit & CDR
 const audit = await pdfMod.auditPdfSecurity(samplePdf, opts);
