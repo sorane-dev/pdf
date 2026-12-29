@@ -649,7 +649,6 @@ fn tessellate_tensor_patch(
     out: &mut Vec<[Vertex; 3]>,
 ) {
     let n = PATCH_SUBDIV;
-    let n_comp = colors[0].len();
     let mut verts: Vec<Vec<Vertex>> = Vec::with_capacity(n + 1);
     for iu in 0..=n {
         let u = iu as f64 / n as f64;
@@ -668,12 +667,16 @@ fn tessellate_tensor_patch(
                 }
             }
             // Corner colors: c0=(0,0), c1=(0,1), c2=(1,1), c3=(1,0)
-            let mut comps = Vec::with_capacity(n_comp);
-            for k in 0..n_comp {
-                let c = (1.0 - u) * ((1.0 - v) * colors[0][k] + v * colors[1][k])
-                    + u * ((1.0 - v) * colors[3][k] + v * colors[2][k]);
-                comps.push(c);
-            }
+            let [c0, c1, c2, c3] = colors;
+            let comps: Vec<f64> = c0
+                .iter()
+                .zip(c1.iter())
+                .zip(c2.iter())
+                .zip(c3.iter())
+                .map(|(((&v0, &v1), &v2), &v3)| {
+                    (1.0 - u) * ((1.0 - v) * v0 + v * v1) + u * ((1.0 - v) * v3 + v * v2)
+                })
+                .collect();
             row.push(Vertex {
                 x: sx,
                 y: sy,
