@@ -355,14 +355,12 @@ pub fn verify_pdf_signatures_with_trust_json(
     verification_time_unix_seconds: u64,
     require_revocation: bool,
 ) -> Result<String, PdfError> {
-    let options = CertificateValidationOptions {
-        verification_time_unix_seconds,
-        trust_anchors,
-        intermediates,
-        crls,
-        ocsp_responses,
-        require_revocation,
-    };
+    let mut options =
+        CertificateValidationOptions::new(verification_time_unix_seconds, trust_anchors);
+    options.intermediates = intermediates;
+    options.crls = crls;
+    options.ocsp_responses = ocsp_responses;
+    options.require_revocation = require_revocation;
     let validator = CertificateValidator::new(&options)?;
     let policy = SignatureValidation {
         signer: Some(&validator),
