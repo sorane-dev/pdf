@@ -45,6 +45,8 @@ pub(crate) fn extract_page_text(doc: &Document, page_id: ObjectId, max_chars: us
         prev_x: 0.0,
         prev_y: 0.0,
         prev_vertical: false,
+        actual_text_depth: 0,
+        mc_actual_text_stack: Vec::new(),
     };
 
     extractor.run_stream(&content_bytes, page_resources, &page_fonts, 0);
@@ -76,6 +78,8 @@ struct TextExtractor<'a> {
     prev_x: f64,
     prev_y: f64,
     prev_vertical: bool,
+    actual_text_depth: usize,
+    mc_actual_text_stack: Vec<bool>,
 }
 
 impl<'a> TextExtractor<'a> {
@@ -228,12 +232,62 @@ impl<'a> TextExtractor<'a> {
                         self.run_form_xobject(xobj_name, resources, fonts, depth + 1);
                     }
                 }
+                "BMC" => {
+                    self.mc_actual_text_stack.push(false);
+                }
+                "BDC" => {
+                    let mut pushed_actual = false;
+                    if let Some(prop_arg) = op.operands.get(1) {
+                        let prop_dict = match prop_arg {
+                            Object::Dictionary(d) => Some(d),
+                            Object::Name(prop_name) => resources
+                                .and_then(|r| {
+                                    r.get_deref(b"Properties", self.doc)
+                                        .and_then(Object::as_dict)
+                                        .ok()
+                                })
+                                .and_then(|props| {
+                                    props
+                                        .get_deref(prop_name, self.doc)
+                                        .and_then(Object::as_dict)
+                                        .ok()
+                                }),
+                            _ => None,
+                        };
+                        if let Some(d) = prop_dict
+                            && let Ok(at_obj) = d.get_deref(b"ActualText", self.doc)
+                            && let Ok(actual) = lopdf::decode_text_string(at_obj)
+                            && !actual.is_empty()
+                        {
+                            if self.actual_text_depth == 0 {
+                                let is_vert = fonts
+                                    .get(&self.cur_font_key)
+                                    .is_some_and(|dec| dec.is_vertical);
+                                self.apply_position_separator(is_vert);
+                                self.append_bounded(&actual);
+                                self.prev_x = self.tx;
+                                self.prev_y = self.ty;
+                                self.prev_vertical = is_vert;
+                                self.has_prev_pos = true;
+                            }
+                            self.actual_text_depth += 1;
+                            pushed_actual = true;
+                        }
+                    }
+                    self.mc_actual_text_stack.push(pushed_actual);
+                }
+                "EMC" if self.mc_actual_text_stack.pop() == Some(true) => {
+                    self.actual_text_depth = self.actual_text_depth.saturating_sub(1);
+                }
                 _ => {}
             }
         }
     }
 
     fn emit_text_run(&mut self, bytes: &[u8], fonts: &BTreeMap<Vec<u8>, FontTextDecoder<'a>>) {
+        if self.actual_text_depth > 0 {
+            return;
+        }
         let Some(decoder) = fonts.get(&self.cur_font_key) else {
             return;
         };
@@ -250,6 +304,9 @@ impl<'a> TextExtractor<'a> {
     }
 
     fn emit_tj_array(&mut self, items: &[Object], fonts: &BTreeMap<Vec<u8>, FontTextDecoder<'a>>) {
+        if self.actual_text_depth > 0 {
+            return;
+        }
         let Some(decoder) = fonts.get(&self.cur_font_key) else {
             return;
         };

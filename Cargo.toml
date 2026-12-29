@@ -34,6 +34,7 @@ wasm-full = ["wasm", "pades", "jp-trust-anchors"]
 
 [dependencies]
 der = { version = "0.8", features = ["alloc", "derive"], default-features = false, optional = true }
+hayro-jpeg2000 = { version = "0.6", default-features = false, features = ["std"] }
 hex = { version = "0.4", optional = true }
 miniz_oxide = "0.9"
 pem-rfc7468 = { version = "1", features = ["alloc"], optional = true }
