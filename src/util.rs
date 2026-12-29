@@ -42,3 +42,15 @@ pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
         None => input.to_owned(),
     }
 }
+
+/// Decode a PDF text string object supporting PDF 2.0 UTF-8 BOM (`0xEF 0xBB 0xBF`,
+/// ISO 32000-2 §7.9.2.2), UTF-16BE/LE BOM, and legacy PDFDocEncoding.
+pub(crate) fn decode_pdf_text_string(obj: &lopdf::Object) -> Option<String> {
+    if let lopdf::Object::String(bytes, _) = obj
+        && let Some(utf8) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        && let Ok(s) = std::str::from_utf8(utf8)
+    {
+        return Some(s.to_owned());
+    }
+    lopdf::decode_text_string(obj).ok()
+}

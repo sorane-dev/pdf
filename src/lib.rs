@@ -24,8 +24,10 @@ pub mod pades;
 #[cfg(feature = "pades")]
 pub mod pades_sign;
 pub mod render;
+mod shading;
 mod text;
 mod ttf;
+mod type1;
 mod util;
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]
 pub mod wasm;
@@ -47,8 +49,10 @@ pub use embed::{
 };
 pub use error::PdfError;
 pub use inspect::{
-    PdfEmbeddedFile, PdfInspection, PdfOutlineItem, inspect_and_render_first_page, inspect_pdf,
-    render_pdf_page_svg, render_pdf_pages_html, render_pdf_pages_svg,
+    PdfEmbeddedFile, PdfInspection, PdfOutlineItem, PdfStructureNode,
+    inspect_and_render_first_page, inspect_pdf, inspect_pdf_with_password, render_pdf_page_svg,
+    render_pdf_page_svg_with_password, render_pdf_pages_html, render_pdf_pages_svg,
+    render_pdf_pages_svg_with_password,
 };
 #[cfg(feature = "pades")]
 pub use pades::{
