@@ -8,7 +8,16 @@ export interface InitPdfOptions {
   moduleUrl?: string | URL;
   wasmUrl?: string | URL;
   wasmBytes?: BufferSource;
+  wasmModule?: WebAssembly.Module;
+  wasmIntegrity?: string;
 }
+
+export function computeBytesSha384Sri(input: ByteInput): Promise<string>;
+export function verifyBytesSha384(
+  input: ByteInput,
+  expectedSri: string,
+  label?: string,
+): Promise<string>;
 
 export interface PdfInspectOptions extends InitPdfOptions {
   /** Optional user or owner password for encrypted PDFs. */
