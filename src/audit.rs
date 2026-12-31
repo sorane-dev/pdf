@@ -762,11 +762,12 @@ pub(crate) fn classify_post_signature_update(
 
     let mut allowed_ids: BTreeSet<ObjectId> = BTreeSet::new();
 
-    // 1. Catalog changes must be strictly limited to /DSS and /AcroForm.
+    // 1. Catalog changes must be strictly limited to /DSS, /AcroForm, and standard /Extensions.
     if modified_ids.contains(&full_root_id) {
         for (k, v) in old_cat.iter() {
             if k.as_slice() != b"DSS"
                 && k.as_slice() != b"AcroForm"
+                && k.as_slice() != b"Extensions"
                 && new_cat.get(k).ok() != Some(v)
             {
                 return PostUpdateKind::ContentModified;
@@ -775,12 +776,59 @@ pub(crate) fn classify_post_signature_update(
         for (k, v) in new_cat.iter() {
             if k.as_slice() != b"DSS"
                 && k.as_slice() != b"AcroForm"
+                && k.as_slice() != b"Extensions"
                 && old_cat.get(k).ok() != Some(v)
             {
                 return PostUpdateKind::ContentModified;
             }
         }
+        if new_cat.get(b"Extensions").ok() != old_cat.get(b"Extensions").ok() {
+            let Some(ext_obj) = new_cat.get(b"Extensions").ok() else {
+                return PostUpdateKind::ContentModified;
+            };
+            if let Ok(ext_id) = ext_obj.as_reference() {
+                let old_ext_ref = old_cat
+                    .get(b"Extensions")
+                    .ok()
+                    .and_then(|o| o.as_reference().ok());
+                if modified_ids.contains(&ext_id) && old_ext_ref != Some(ext_id) {
+                    return PostUpdateKind::ContentModified;
+                }
+                allowed_ids.insert(ext_id);
+            }
+            let Ok(ext_dict) = new_cat
+                .get_deref(b"Extensions", full_doc)
+                .and_then(Object::as_dict)
+            else {
+                return PostUpdateKind::ContentModified;
+            };
+            if !validate_ltv_extensions_dict(ext_dict) {
+                return PostUpdateKind::ContentModified;
+            }
+        }
         allowed_ids.insert(full_root_id);
+    }
+
+    // 1b. Allow updating /ModDate (and only /ModDate, as a plain string) on the existing /Info dict.
+    if let (Ok(old_info_id), Ok(new_info_id)) = (
+        prefix_doc
+            .trailer
+            .get(b"Info")
+            .and_then(Object::as_reference),
+        full_doc.trailer.get(b"Info").and_then(Object::as_reference),
+    ) && old_info_id == new_info_id
+        && modified_ids.contains(&new_info_id)
+    {
+        let (Ok(old_info), Ok(new_info)) = (
+            prefix_doc.get_dictionary(old_info_id),
+            full_doc.get_dictionary(new_info_id),
+        ) else {
+            return PostUpdateKind::ContentModified;
+        };
+        if !validate_ltv_info_moddate_only(old_info, new_info) {
+            return PostUpdateKind::ContentModified;
+        }
+        allowed_ids.insert(new_info_id);
     }
 
     // 2. Validate /DSS subtree if added or modified.
@@ -956,6 +1004,69 @@ fn validate_ltv_stream_array(
         }
         if added_ids.contains(&stream_id) {
             allowed_ids.insert(stream_id);
+        }
+    }
+    true
+}
+
+fn validate_ltv_extensions_dict(ext_dict: &Dictionary) -> bool {
+    if ext_dict.is_empty() || ext_dict.len() > 16 {
+        return false;
+    }
+    for (k, v) in ext_dict.iter() {
+        if k.as_slice() == b"Type" {
+            if v.as_name().ok() != Some(b"Extensions") {
+                return false;
+            }
+            continue;
+        }
+        let Ok(entry) = v.as_dict() else {
+            return false;
+        };
+        let mut has_base = false;
+        let mut has_level = false;
+        for (ek, ev) in entry.iter() {
+            match ek.as_slice() {
+                b"Type" => {
+                    if ev.as_name().ok() != Some(b"DeveloperExtensions") {
+                        return false;
+                    }
+                }
+                b"BaseVersion" => {
+                    if ev.as_name().is_err() {
+                        return false;
+                    }
+                    has_base = true;
+                }
+                b"ExtensionLevel" => {
+                    if ev.as_i64().is_err() {
+                        return false;
+                    }
+                    has_level = true;
+                }
+                _ => return false,
+            }
+        }
+        if !has_base || !has_level {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_ltv_info_moddate_only(old_info: &Dictionary, new_info: &Dictionary) -> bool {
+    for (k, v) in old_info.iter() {
+        if k.as_slice() != b"ModDate" && new_info.get(k).ok() != Some(v) {
+            return false;
+        }
+    }
+    for (k, v) in new_info.iter() {
+        if k.as_slice() == b"ModDate" {
+            if !matches!(v, Object::String(_, _)) {
+                return false;
+            }
+        } else if old_info.get(k).ok() != Some(v) {
+            return false;
         }
     }
     true

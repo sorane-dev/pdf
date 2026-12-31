@@ -938,4 +938,106 @@ mod pades_shadow_attack_tests {
             Some(PdfRevisionPostUpdate::ContentModified)
         );
     }
+
+    #[test]
+    fn pades_lt_allows_info_moddate_and_extensions_but_rejects_info_title_tampering() {
+        let placeholder_br = b"/ByteRange [0 00100 00110 00000]";
+        let objs = [
+            b"<< /Producer (FreePDF) /CreationDate (D:20261204111734+01'00') >>".to_vec(),
+            b"<< /Type /Catalog /Pages 3 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 595 842] >>".to_vec(),
+            [
+                b"<< /Type /Sig /SubFilter /ETSI.CAdES.detached ".as_slice(),
+                placeholder_br.as_slice(),
+                b" /Contents <00> >>".as_slice(),
+            ]
+            .concat(),
+        ];
+        // Build base PDF with /Root 2 0 R and /Info 1 0 R.
+        let mut base = Vec::new();
+        base.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
+        let mut offsets = vec![0usize];
+        for (idx, body) in objs.iter().enumerate() {
+            offsets.push(base.len());
+            base.extend_from_slice(format!("{} 0 obj\n", idx + 1).as_bytes());
+            base.extend_from_slice(body);
+            base.extend_from_slice(b"\nendobj\n");
+        }
+        let base_xref = base.len();
+        base.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            base.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        base.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 2 0 R /Info 1 0 R >>\nstartxref\n{base_xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        let base_len = base.len();
+        let br_pos = base
+            .windows(placeholder_br.len())
+            .position(|w| w == placeholder_br)
+            .unwrap();
+        let actual_br = format!("/ByteRange [0 00100 00110 {:05}]", base_len - 110);
+        base[br_pos..br_pos + actual_br.len()].copy_from_slice(actual_br.as_bytes());
+
+        // Case 1: Legitimate PAdES-LT update adding /DSS, /Catalog /Extensions, and /Info /ModDate.
+        let mut legit = base.clone();
+        let off1 = legit.len();
+        legit.extend_from_slice(
+            b"1 0 obj\n<< /Producer (FreePDF) /CreationDate (D:20261204111734+01'00') /ModDate (D:20261204111735+01'00') >>\nendobj\n",
+        );
+        let off2 = legit.len();
+        legit.extend_from_slice(
+            b"2 0 obj\n<< /Type /Catalog /Pages 3 0 R /Extensions << /ESIC << /BaseVersion /1.7 /ExtensionLevel 2 >> >> /DSS 6 0 R >>\nendobj\n",
+        );
+        let off6 = legit.len();
+        legit.extend_from_slice(b"6 0 obj\n<< /Certs [7 0 R] >>\nendobj\n");
+        let off7 = legit.len();
+        legit.extend_from_slice(b"7 0 obj\n<< /Length 4 >>\nstream\n0123\nendstream\nendobj\n");
+        let inc_xref = legit.len();
+        legit.extend_from_slice(
+            format!(
+                "xref\n1 2\n{off1:010} 00000 n \n{off2:010} 00000 n \n6 2\n{off6:010} 00000 n \n{off7:010} 00000 n \n\
+trailer\n<< /Size 8 /Root 2 0 R /Info 1 0 R /Prev {base_xref} >>\nstartxref\n{inc_xref}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let audit_legit = audit_pdf_security(&legit);
+        assert!(
+            audit_legit.safe,
+            "legitimate PAdES-LT /Info /ModDate + /Extensions + /DSS must be safe: {:?}",
+            audit_legit.findings
+        );
+
+        // Case 2: Tampering /Info /Title in the post-signature update must be flagged.
+        let mut tampered = base;
+        let off1_t = tampered.len();
+        tampered.extend_from_slice(
+            b"1 0 obj\n<< /Producer (FreePDF) /CreationDate (D:20261204111734+01'00') /Title (Tampered) >>\nendobj\n",
+        );
+        let inc_xref_t = tampered.len();
+        tampered.extend_from_slice(
+            format!(
+                "xref\n1 1\n{off1_t:010} 00000 n \n\
+trailer\n<< /Size 6 /Root 2 0 R /Info 1 0 R /Prev {base_xref} >>\nstartxref\n{inc_xref_t}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let audit_tampered = audit_pdf_security(&tampered);
+        assert!(
+            !audit_tampered.safe
+                && audit_tampered
+                    .findings
+                    .iter()
+                    .any(|f| f.code == PdfFindingCode::PdfShadowUpdateRisk),
+            "tampered /Info /Title must be flagged as Shadow Attack: {:?}",
+            audit_tampered.findings
+        );
+    }
 }
