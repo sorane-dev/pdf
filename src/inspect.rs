@@ -81,7 +81,12 @@ pub struct PdfStructureNode {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PdfEmbeddedFile {
-    /// Embedded file name (`/UF` or `/F`).
+    /// Raw embedded file name extracted from PDF metadata (`/UF` or `/F`).
+    ///
+    /// This value is untrusted PDF metadata and may contain path traversal
+    /// segments, drive prefixes, or control characters. Call
+    /// [`Self::safe_filename`] (or [`sanitize_attachment_filename`]) before
+    /// using it to construct a filesystem path.
     pub name: String,
     /// Optional MIME subtype (e.g. `"text/xml"`, `"application/xml"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +111,42 @@ pub struct PdfEmbeddedFile {
     /// Raw decompressed bytes (omitted from JSON serialization).
     #[serde(skip)]
     pub bytes: Vec<u8>,
+}
+
+impl PdfEmbeddedFile {
+    /// Return a filesystem-safe basename derived from [`Self::name`] via
+    /// [`sanitize_attachment_filename`].
+    ///
+    /// Always use this helper (rather than raw [`Self::name`]) before writing
+    /// extracted attachment bytes to a local filesystem path.
+    pub fn safe_filename(&self) -> String {
+        sanitize_attachment_filename(&self.name)
+    }
+}
+
+/// Sanitize an untrusted PDF attachment filename into a safe single-segment basename.
+///
+/// - Strips ASCII control characters (`< 0x20` and `0x7F`).
+/// - Keeps only the final path segment after `/` and `\`.
+/// - Strips Windows drive prefixes (such as `C:`) and leading/trailing whitespace.
+/// - Replaces empty names, `"."`, `".."`, and names with leading dots with `"attachment"`.
+pub fn sanitize_attachment_filename(name: &str) -> String {
+    let no_ctrl: String = name.chars().filter(|c| !c.is_ascii_control()).collect();
+    let mut segment = no_ctrl.rsplit(['/', '\\']).next().unwrap_or("");
+    loop {
+        segment = segment.trim();
+        let bytes = segment.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            segment = &segment[2..];
+        } else {
+            break;
+        }
+    }
+    if segment.is_empty() || segment.starts_with('.') {
+        "attachment".to_owned()
+    } else {
+        segment.to_owned()
+    }
 }
 
 /// Structured inspection summary for a PDF document.
@@ -1497,5 +1538,49 @@ mod tests {
             format_pdf_date("D:20261231235959+09'00'"),
             "2026-12-31 23:59:59 +09:00"
         );
+    }
+
+    #[test]
+    fn sanitize_attachment_filename_strips_traversal_controls_and_preserves_utf8() {
+        assert_eq!(sanitize_attachment_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_attachment_filename(r"C:\Windows\win.ini"),
+            "win.ini"
+        );
+        assert_eq!(sanitize_attachment_filename("C:secret.txt"), "secret.txt");
+        assert_eq!(sanitize_attachment_filename("C:"), "attachment");
+        assert_eq!(sanitize_attachment_filename(r"C:\"), "attachment");
+        assert_eq!(sanitize_attachment_filename(".."), "attachment");
+        assert_eq!(sanitize_attachment_filename("."), "attachment");
+        assert_eq!(sanitize_attachment_filename(".bashrc"), "attachment");
+        assert_eq!(sanitize_attachment_filename("dir/.env"), "attachment");
+        assert_eq!(sanitize_attachment_filename(""), "attachment");
+        assert_eq!(sanitize_attachment_filename("   \t\r\n  "), "attachment");
+        assert_eq!(
+            sanitize_attachment_filename("inv\x00oice\x07\x1f\x7f.xml"),
+            "invoice.xml"
+        );
+        assert_eq!(sanitize_attachment_filename("\x00\x01\x7f"), "attachment");
+        assert_eq!(
+            sanitize_attachment_filename("  請求書_2026年12月.pdf  "),
+            "請求書_2026年12月.pdf"
+        );
+        assert_eq!(
+            sanitize_attachment_filename("/path/to/納品書_日本語.xml"),
+            "納品書_日本語.xml"
+        );
+
+        let embedded = PdfEmbeddedFile {
+            name: "../../etc/passwd".into(),
+            mime_type: None,
+            description: None,
+            af_relationship: None,
+            size_bytes: 0,
+            is_xml: false,
+            sha256: String::new(),
+            artifact_kind: None,
+            bytes: Vec::new(),
+        };
+        assert_eq!(embedded.safe_filename(), "passwd");
     }
 }

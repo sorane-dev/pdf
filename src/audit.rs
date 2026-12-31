@@ -4,7 +4,8 @@
 //!
 //! Detects embedded JavaScript (`/JavaScript`, `/JS`), automatic/active actions
 //! (`/OpenAction`, `/AA`, `/Launch`, `/SubmitForm`, `/ImportData`, `/GoToR`, `/GoToE`,
-//! `/RichMedia`), dynamic `/XFA` forms, external `/URI` links, embedded file attachments,
+//! `/RichMedia`), dynamic `/XFA` forms, external stream file specifications (`/F`,
+//! `/FFilter`, `/FDecodeParms`), external `/URI` links, embedded file attachments,
 //! encryption dictionaries, and suspicious post-signature incremental updates (PDF Shadow Attacks).
 
 use std::collections::BTreeSet;
@@ -50,6 +51,8 @@ pub enum PdfFindingCode {
     PdfActiveAction,
     /// Dynamic PDF `/XFA` XML form stream.
     PdfXfaForm,
+    /// External PDF stream file specification (`/F`, `/FFilter`, or `/FDecodeParms`, ISO 32000-1 §7.3.8.2 Table 5).
+    PdfExternalStream,
     /// External `/URI` link action inside a PDF.
     PdfExternalUri,
     /// Embedded file attachment (`/EmbeddedFiles` / `/FileAttachment`) inside a PDF.
@@ -70,6 +73,7 @@ impl PdfFindingCode {
             Self::InputSizeLimitExceeded
             | Self::PdfActiveAction
             | Self::PdfXfaForm
+            | Self::PdfExternalStream
             | Self::PdfShadowUpdateRisk
             | Self::MalformedPdf => PdfAuditSeverity::High,
             Self::PdfExternalUri | Self::PdfEmbeddedFile | Self::PdfEncrypted => {
@@ -279,9 +283,10 @@ pub fn audit_pdf_security_with_options(
     let mut js_hits = 0usize;
     let mut uri_hits = 0usize;
     let mut xfa_hits = 0usize;
+    let mut external_stream_hits = 0usize;
     let mut nesting_limit_reported = false;
     let mut sig_byte_range_ends: Vec<usize> = Vec::new();
-    let mut nested_dicts: Vec<&lopdf::Dictionary> = Vec::new();
+    let mut nested_dicts: Vec<(&lopdf::Dictionary, bool)> = Vec::new();
 
     for (&obj_id, obj) in doc.objects.iter().take(MAX_PDF_OBJECTS) {
         let loc = format!("obj {} {} R", obj_id.0, obj_id.1);
@@ -302,7 +307,59 @@ pub fn audit_pdf_security_with_options(
                 },
             );
         }
-        for &dict in &nested_dicts {
+        for &(dict, is_stream) in &nested_dicts {
+            // External stream file specification (ISO 32000-1 §7.3.8.2 Table 5: /F, /FFilter, /FDecodeParms)
+            if is_stream && (dict.has(b"F") || dict.has(b"FFilter") || dict.has(b"FDecodeParms")) {
+                external_stream_hits += 1;
+                if external_stream_hits <= 8 {
+                    let key_label = if dict.has(b"F") {
+                        "/F"
+                    } else if dict.has(b"FFilter") {
+                        "/FFilter"
+                    } else {
+                        "/FDecodeParms"
+                    };
+                    let snippet = dict
+                        .get_deref(b"F", &doc)
+                        .ok()
+                        .and_then(|f_obj| {
+                            decode_pdf_text_string(f_obj)
+                                .or_else(|| {
+                                    f_obj
+                                        .as_str()
+                                        .ok()
+                                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                                })
+                                .or_else(|| {
+                                    f_obj.as_dict().ok().and_then(|fs| {
+                                        fs.get_deref(b"UF", &doc)
+                                            .or_else(|_| fs.get_deref(b"F", &doc))
+                                            .ok()
+                                            .and_then(|s_obj| {
+                                                decode_pdf_text_string(s_obj).or_else(|| {
+                                                    s_obj.as_str().ok().map(|b| {
+                                                        String::from_utf8_lossy(b).into_owned()
+                                                    })
+                                                })
+                                            })
+                                    })
+                                })
+                        })
+                        .map(|s| s.chars().take(120).collect());
+                    push_finding(
+                        &mut findings,
+                        PdfSecurityFinding {
+                            code: PdfFindingCode::PdfExternalStream,
+                            severity: PdfAuditSeverity::High,
+                            message: format!(
+                                "External PDF stream reference ({key_label}) detected (potential SSRF / local file read)."
+                            ),
+                            location: Some(format!("{loc}:{key_label}")),
+                            snippet,
+                        },
+                    );
+                }
+            }
             // Track ByteRange ends for Shadow Attack check
             if let Ok(br) = dict
                 .get_deref(b"ByteRange", &doc)
@@ -1245,7 +1302,7 @@ fn validate_ltv_sig_dict(full_doc: &Document, sig_dict: &Dictionary) -> bool {
             return false;
         }
     }
-    let mut nested = vec![sig_dict];
+    let mut nested = vec![(sig_dict, false)];
     let mut truncated = false;
     for (_, val) in sig_dict.iter() {
         collect_nested_dicts(val, 1, &mut nested, &mut truncated);
@@ -1253,7 +1310,10 @@ fn validate_ltv_sig_dict(full_doc: &Document, sig_dict: &Dictionary) -> bool {
     if truncated {
         return false;
     }
-    for d in nested {
+    for (d, is_stream) in nested {
+        if is_stream && (d.has(b"F") || d.has(b"FFilter") || d.has(b"FDecodeParms")) {
+            return false;
+        }
         for forbidden in [
             b"JavaScript".as_slice(),
             b"JS".as_slice(),
@@ -1499,7 +1559,7 @@ fn collect_xfa_payloads(
 fn collect_nested_dicts<'a>(
     obj: &'a Object,
     depth: usize,
-    out: &mut Vec<&'a lopdf::Dictionary>,
+    out: &mut Vec<(&'a lopdf::Dictionary, bool)>,
     truncated: &mut bool,
 ) {
     if depth > MAX_NESTED_DEPTH || out.len() >= MAX_NESTED_DICTS_PER_OBJ {
@@ -1513,13 +1573,13 @@ fn collect_nested_dicts<'a>(
     }
     match obj {
         Object::Dictionary(d) => {
-            out.push(d);
+            out.push((d, false));
             for (_, val) in d.iter() {
                 collect_nested_dicts(val, depth + 1, out, truncated);
             }
         }
         Object::Stream(s) => {
-            out.push(&s.dict);
+            out.push((&s.dict, true));
             for (_, val) in s.dict.iter() {
                 collect_nested_dicts(val, depth + 1, out, truncated);
             }

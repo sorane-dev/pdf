@@ -453,6 +453,118 @@ fn post_signature_bytes_heuristic_blocks_hex_escapes_objstm_and_ocproperties() {
     );
 }
 
+#[test]
+fn audit_and_disarm_catch_and_strip_external_stream_file_specs() {
+    for target in ["http://evil.example/payload", "/etc/passwd"] {
+        let mut doc = Document::load_mem(&build_clean_pdf()).expect("load clean PDF");
+        let ext_stream = Stream::new(
+            Dictionary::from_iter([
+                ("F", Object::string_literal(target)),
+                ("FFilter", Object::Name(b"FlateDecode".to_vec())),
+                (
+                    "FDecodeParms",
+                    Object::Dictionary(Dictionary::from_iter([("Columns", Object::Integer(4))])),
+                ),
+            ]),
+            Vec::new(),
+        );
+        doc.add_object(ext_stream);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).expect("save external-stream PDF");
+
+        let report = audit_pdf_security(&bytes);
+        assert!(
+            !report.safe,
+            "external stream /F ({target}) must mark PDF unsafe"
+        );
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.code == PdfFindingCode::PdfExternalStream)
+            .expect("expected PdfExternalStream finding");
+        assert_eq!(finding.severity, PdfAuditSeverity::High);
+        assert_eq!(finding.snippet.as_deref(), Some(target));
+
+        for options in [PdfDisarmOptions::standard(), PdfDisarmOptions::strict()] {
+            let disarmed = disarm_pdf(&bytes, &options).expect("disarm external stream PDF");
+            assert!(
+                disarmed.report.output_safe,
+                "disarmed output must be safe for {target} (strict={}): {:?}",
+                options.strict, disarmed.report.output_audit.findings
+            );
+            assert!(
+                disarmed
+                    .report
+                    .actions
+                    .iter()
+                    .any(|a| a.rule_id == "CDR-PDF-EXT-STREAM"),
+                "expected CDR-PDF-EXT-STREAM action in report: {:?}",
+                disarmed.report.actions
+            );
+            let reparsed = Document::load_mem(&disarmed.bytes).expect("reparse disarmed PDF");
+            for obj in reparsed.objects.values() {
+                if let Object::Stream(s) = obj {
+                    assert!(!s.dict.has(b"F"), "stream /F must be stripped");
+                    assert!(!s.dict.has(b"FFilter"), "stream /FFilter must be stripped");
+                    assert!(
+                        !s.dict.has(b"FDecodeParms"),
+                        "stream /FDecodeParms must be stripped"
+                    );
+                }
+            }
+        }
+    }
+
+    // Benign non-stream dictionary with /F (e.g., annotation flags) must not trigger PdfExternalStream
+    let mut benign_doc = Document::load_mem(&build_clean_pdf()).expect("load clean PDF");
+    benign_doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Annot".to_vec())),
+        ("Subtype", Object::Name(b"Text".to_vec())),
+        ("F", Object::Integer(4)),
+    ]));
+    let mut benign_bytes = Vec::new();
+    benign_doc
+        .save_to(&mut benign_bytes)
+        .expect("save benign PDF");
+    let benign_report = audit_pdf_security(&benign_bytes);
+    assert!(benign_report.safe);
+    assert!(
+        !benign_report
+            .findings
+            .iter()
+            .any(|f| f.code == PdfFindingCode::PdfExternalStream)
+    );
+}
+
+#[test]
+fn inspect_embedded_file_safe_filename_neutralizes_traversal() {
+    let mut doc = Document::load_mem(&build_clean_pdf()).expect("load clean PDF");
+    let ef_stream_id = doc.add_object(Stream::new(
+        Dictionary::from_iter([("Subtype", Object::Name(b"text/plain".to_vec()))]),
+        b"synthetic".to_vec(),
+    ));
+    doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Filespec".to_vec())),
+        ("F", Object::string_literal("../../etc/passwd")),
+        ("UF", Object::string_literal("../../etc/passwd")),
+        (
+            "EF",
+            Object::Dictionary(Dictionary::from_iter([(
+                "F",
+                Object::Reference(ef_stream_id),
+            )])),
+        ),
+    ]));
+    let mut pdf = Vec::new();
+    doc.save_to(&mut pdf)
+        .expect("save PDF with traversal attachment");
+
+    let inspection = inspect_pdf(&pdf).expect("inspect PDF");
+    assert_eq!(inspection.embedded_files.len(), 1);
+    assert_eq!(inspection.embedded_files[0].name, "../../etc/passwd");
+    assert_eq!(inspection.embedded_files[0].safe_filename(), "passwd");
+}
+
 #[cfg(feature = "pades")]
 mod pades_shadow_attack_tests {
     use super::*;
