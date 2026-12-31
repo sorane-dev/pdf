@@ -164,10 +164,7 @@ impl<'a> FdSelect<'a> {
                 .and_then(|(start, end)| data.get(start..end))
                 .map_or(Self::None, Self::Format0),
             3 => {
-                let Some((s1, s3)) = offset
-                    .checked_add(1)
-                    .and_then(|a| offset.checked_add(3).map(|b| (a, b)))
-                else {
+                let Some((s1, s3)) = offset.checked_add(1).zip(offset.checked_add(3)) else {
                     return Self::None;
                 };
                 let Some(n_bytes) = data.get(s1..s3) else {
@@ -198,10 +195,7 @@ impl<'a> FdSelect<'a> {
                 Self::Format3 { ranges, sentinel }
             }
             4 => {
-                let Some((s1, s5)) = offset
-                    .checked_add(1)
-                    .and_then(|a| offset.checked_add(5).map(|b| (a, b)))
-                else {
+                let Some((s1, s5)) = offset.checked_add(1).zip(offset.checked_add(5)) else {
                     return Self::None;
                 };
                 let Some(n_bytes) = data.get(s1..s5) else {
@@ -399,7 +393,7 @@ fn parse_vstore_region_counts(data: &[u8], offset: usize) -> Vec<usize> {
         };
         let region_count = sub_off
             .checked_add(4)
-            .and_then(|s| sub_off.checked_add(6).map(|e| (s, e)))
+            .zip(sub_off.checked_add(6))
             .and_then(|(s, e)| data.get(s..e))
             .map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
         counts.push(region_count);
