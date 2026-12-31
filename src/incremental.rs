@@ -102,7 +102,7 @@ pub(crate) fn write_incremental_xref_and_trailer(
     while i < entries.len() {
         let start_num = entries[i].0;
         let mut end = i + 1;
-        while end < entries.len() && entries[end].0 == entries[end - 1].0 + 1 {
+        while end < entries.len() && entries[end - 1].0.checked_add(1) == Some(entries[end].0) {
             end += 1;
         }
         let count = end - i;

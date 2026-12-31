@@ -14,6 +14,8 @@ const MAX_T1_STEPS: usize = 4096;
 const MAX_T1_CALL_DEPTH: usize = 16;
 const MAX_T1_CHARSTRINGS: usize = 4096;
 const MAX_T1_SUBRS: usize = 4096;
+const MAX_T1_PATH_BYTES: usize = 256 * 1024;
+const MAX_T1_SEAC_DEPTH: usize = 2;
 
 /// Rendered Type 1 glyph outline normalized to 1000-unit em space (Y-up).
 #[derive(Debug, Clone)]
@@ -458,6 +460,7 @@ struct Type1Vm<'a> {
     sbx: f64,
     width: f64,
     steps: usize,
+    seac_depth: usize,
     in_flex: bool,
     flex_pts: Vec<(f64, f64)>,
 }
@@ -474,6 +477,7 @@ impl<'a> Type1Vm<'a> {
             sbx: 0.0,
             width: 500.0,
             steps: 0,
+            seac_depth: 0,
             in_flex: false,
             flex_pts: Vec::new(),
         }
@@ -490,38 +494,44 @@ impl<'a> Type1Vm<'a> {
     fn move_to(&mut self, x: f64, y: f64) {
         self.x = x;
         self.y = y;
-        let _ = write!(self.path, "M{:.1} {:.1} ", self.sx(x), self.sy(y));
+        if self.path.len() < MAX_T1_PATH_BYTES {
+            let _ = write!(self.path, "M{:.1} {:.1} ", self.sx(x), self.sy(y));
+        }
     }
 
     fn line_to(&mut self, x: f64, y: f64) {
         self.x = x;
         self.y = y;
-        let _ = write!(self.path, "L{:.1} {:.1} ", self.sx(x), self.sy(y));
+        if self.path.len() < MAX_T1_PATH_BYTES {
+            let _ = write!(self.path, "L{:.1} {:.1} ", self.sx(x), self.sy(y));
+        }
     }
 
     fn curve_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
         self.x = x3;
         self.y = y3;
-        let _ = write!(
-            self.path,
-            "C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1} ",
-            self.sx(x1),
-            self.sy(y1),
-            self.sx(x2),
-            self.sy(y2),
-            self.sx(x3),
-            self.sy(y3)
-        );
+        if self.path.len() < MAX_T1_PATH_BYTES {
+            let _ = write!(
+                self.path,
+                "C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1} ",
+                self.sx(x1),
+                self.sy(y1),
+                self.sx(x2),
+                self.sy(y2),
+                self.sx(x3),
+                self.sy(y3)
+            );
+        }
     }
 
     fn run(&mut self, code: &[u8], depth: usize) -> Option<()> {
-        if depth > MAX_T1_CALL_DEPTH {
+        if depth > MAX_T1_CALL_DEPTH || self.path.len() >= MAX_T1_PATH_BYTES {
             return None;
         }
         let mut i = 0usize;
         while i < code.len() {
             self.steps += 1;
-            if self.steps > MAX_T1_STEPS {
+            if self.steps > MAX_T1_STEPS || self.path.len() >= MAX_T1_PATH_BYTES {
                 return None;
             }
             let b0 = code[i];
@@ -699,6 +709,9 @@ impl<'a> Type1Vm<'a> {
                         }
                         6 => {
                             // seac: asb adx ady bchar achar
+                            if self.seac_depth >= MAX_T1_SEAC_DEPTH {
+                                return None;
+                            }
                             if self.stack.len() >= 5 {
                                 let asb = self.stack[0];
                                 let adx = self.stack[1];
@@ -708,24 +721,46 @@ impl<'a> Type1Vm<'a> {
                                 self.stack.clear();
                                 let saved_width = self.width;
                                 let saved_sbx = self.sbx;
+                                self.seac_depth += 1;
                                 if let Some(bname) = standard_encoding_name(bchar)
                                     && let Some(bcs) = self.font.charstrings.get(bname)
+                                    && self.run(bcs, depth + 1).is_none()
                                 {
-                                    let _ = self.run(bcs, depth + 1);
+                                    self.seac_depth -= 1;
+                                    return None;
                                 }
-                                if let Some(aname) = standard_encoding_name(achar)
+                                if self.steps <= MAX_T1_STEPS
+                                    && self.path.len() < MAX_T1_PATH_BYTES
+                                    && let Some(aname) = standard_encoding_name(achar)
                                     && let Some(acs) = self.font.charstrings.get(aname)
                                 {
                                     let mut sub = Type1Vm::new(self.font);
-                                    if sub.run(acs, depth + 1).is_some() {
-                                        let ox = adx + saved_sbx - asb;
-                                        let oy = ady;
-                                        let shifted =
-                                            translate_svg_path(&sub.path, self.sx(ox), self.sy(oy));
-                                        self.path.push_str(&shifted);
+                                    sub.steps = self.steps;
+                                    sub.seac_depth = self.seac_depth;
+                                    let ok = sub.run(acs, depth + 1).is_some();
+                                    self.steps = sub.steps;
+                                    if !ok {
+                                        self.seac_depth -= 1;
+                                        return None;
                                     }
+                                    let ox = adx + saved_sbx - asb;
+                                    let oy = ady;
+                                    let shifted =
+                                        translate_svg_path(&sub.path, self.sx(ox), self.sy(oy));
+                                    if self.path.len().saturating_add(shifted.len())
+                                        > MAX_T1_PATH_BYTES
+                                    {
+                                        self.seac_depth -= 1;
+                                        return None;
+                                    }
+                                    self.path.push_str(&shifted);
                                 }
+                                self.seac_depth -= 1;
                                 self.width = saved_width;
+                                if self.steps > MAX_T1_STEPS || self.path.len() > MAX_T1_PATH_BYTES
+                                {
+                                    return None;
+                                }
                             }
                             return Some(());
                         }
@@ -751,7 +786,9 @@ impl<'a> Type1Vm<'a> {
                         16 => {
                             // callothersubr: arg1 .. argN n othersubr#
                             let other = self.stack.pop().unwrap_or(-1.0) as i32;
-                            let n = self.stack.pop().unwrap_or(0.0).max(0.0) as usize;
+                            let n = (self.stack.pop().unwrap_or(0.0).max(0.0) as usize)
+                                .min(self.stack.len())
+                                .min(64);
                             let mut args = Vec::with_capacity(n);
                             for _ in 0..n {
                                 if let Some(v) = self.stack.pop() {
@@ -1038,5 +1075,32 @@ mod tests {
         assert!(glyph.path_d.contains("L300.0 700.0"));
         assert!(glyph.path_d.contains("L600.0 0.0"));
         assert!(glyph.path_d.contains('Z'));
+    }
+
+    #[test]
+    fn callothersubr_huge_arg_count_and_self_referential_seac_do_not_oom_or_hang() {
+        let mut charstrings = BTreeMap::new();
+        // 255 <i32::MAX> (n), 139 (other=0), 12 16 (callothersubr), 14 (endchar)
+        charstrings.insert(
+            "A".to_owned(),
+            vec![255, 0x3F, 0xFF, 0xFF, 0xFF, 139, 12, 16, 14],
+        );
+        // Self-referential seac: B calls seac(0, 10, 0, bchar=66 'B', achar=66 'B')
+        // 66 encoded as 139 + 66 = 205; 0 -> 139; 10 -> 149; seac -> 12 6
+        charstrings.insert("B".to_owned(), vec![139, 149, 139, 205, 205, 12, 6]);
+        let font = Type1Font {
+            scale_x: 1.0,
+            scale_y: 1.0,
+            encoding: BTreeMap::from([(65, "A".to_owned()), (66, "B".to_owned())]),
+            subrs: Vec::new(),
+            charstrings,
+            glyph_names: vec!["A".to_owned(), "B".to_owned()],
+            name_to_gid: BTreeMap::from([("A".to_owned(), 0), ("B".to_owned(), 1)]),
+        };
+
+        // Must complete immediately without attempting a multi-GiB Vec::with_capacity allocation.
+        let _ = font.render_gid(0);
+        // Self-referential seac must abort cleanly within bounded steps/depth.
+        assert!(font.render_gid(1).is_none());
     }
 }

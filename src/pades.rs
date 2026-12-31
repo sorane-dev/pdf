@@ -510,7 +510,7 @@ fn verify_signature(
     } else {
         report.coverage = PdfCoverage::EarlierRevision;
         report.post_signature_update = Some(
-            match crate::audit::classify_post_signature_bytes(&bytes[end..]) {
+            match crate::audit::classify_post_signature_update(bytes, doc, end) {
                 crate::audit::PostUpdateKind::Empty => PdfRevisionPostUpdate::None,
                 crate::audit::PostUpdateKind::LtvOnly => PdfRevisionPostUpdate::LtvOnly,
                 crate::audit::PostUpdateKind::ContentModified => {
@@ -1006,8 +1006,11 @@ fn read_dss_stream(doc: &Document, item: &Object, max_len: usize) -> Option<Vec<
         return None;
     };
     let bytes = if stream.is_compressed() {
-        stream.decompressed_content().ok()?
+        stream.decompressed_content_with_limit(max_len).ok()?
     } else {
+        if stream.content.is_empty() || stream.content.len() > max_len {
+            return None;
+        }
         stream.content.clone()
     };
     (!bytes.is_empty() && bytes.len() <= max_len).then_some(bytes)
@@ -1164,7 +1167,8 @@ fn format_pdf_date(raw: &str) -> String {
         }
         if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() >= 3 {
             let clean = tz.replace('\'', "");
-            if clean.len() >= 5 && clean[1..5].bytes().all(|c| c.is_ascii_digit()) {
+            let clean_bytes = clean.as_bytes();
+            if clean_bytes.len() >= 5 && clean_bytes[1..5].iter().all(u8::is_ascii_digit) {
                 return format!("{date}{}:{}", &clean[0..3], &clean[3..5]);
             }
             return format!("{date}{clean}");
@@ -1210,4 +1214,43 @@ fn extract_doc_mdp_permission(doc: &Document, dict: &Dictionary) -> Option<u8> {
 
 fn pdf_error(reason: &str) -> PdfError {
     PdfError::Unsupported(format!("PDF signature verification: {reason}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::Stream;
+
+    #[test]
+    fn dss_stream_rejects_decompression_bomb_and_oversized_uncompressed_stream() {
+        let mut doc = Document::with_version("1.7");
+        let bomb_plain = vec![0x41u8; 256 * 1024];
+        let bomb_deflated = miniz_oxide::deflate::compress_to_vec_zlib(&bomb_plain, 9);
+        let compressed_id = doc.add_object(Stream::new(
+            Dictionary::from_iter([("Filter", Object::Name(b"FlateDecode".to_vec()))]),
+            bomb_deflated,
+        ));
+        let uncompressed_id = doc.add_object(Stream::new(Dictionary::new(), vec![0x42u8; 2048]));
+        let small_id = doc.add_object(Stream::new(Dictionary::new(), vec![0x30, 0x82, 0x01, 0x00]));
+
+        assert!(read_dss_stream(&doc, &Object::Reference(compressed_id), 1024).is_none());
+        assert!(read_dss_stream(&doc, &Object::Reference(uncompressed_id), 1024).is_none());
+        assert_eq!(
+            read_dss_stream(&doc, &Object::Reference(small_id), 1024).as_deref(),
+            Some([0x30, 0x82, 0x01, 0x00].as_slice())
+        );
+    }
+
+    #[test]
+    fn format_pdf_date_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(
+            format_pdf_date("D:20260101120000+あいう"),
+            "2026-01-01 12:00:00+あいう"
+        );
+        assert_eq!(format_pdf_date("D:2026年12月31日"), "D:2026年12月31日");
+        assert_eq!(
+            format_pdf_date("D:20260101120000+09'00'"),
+            "2026-01-01 12:00:00+09:00"
+        );
+    }
 }

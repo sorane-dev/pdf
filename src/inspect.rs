@@ -29,6 +29,8 @@ const MAX_OUTLINE_ITEMS: usize = 512;
 const MAX_OUTLINE_DEPTH: usize = 8;
 const MAX_STRUCT_NODES: usize = 2048;
 const MAX_STRUCT_DEPTH: usize = 24;
+const MAX_STRUCT_K_ITEMS: usize = 2048;
+const MAX_STRUCT_OWN_TEXT_BYTES: usize = 32_768;
 const PT_TO_MM: f64 = 25.4 / 72.0;
 
 /// Bookmark / document outline entry extracted from `/Catalog /Outlines` (ISO 32000-1 §12.3.3).
@@ -1001,8 +1003,26 @@ fn parse_struct_elem(
     let mut children = Vec::new();
     if let Ok(k_obj) = dict.get_deref(b"K", doc) {
         let items: Vec<&Object> = match k_obj {
-            Object::Array(arr) => arr.iter().collect(),
+            Object::Array(arr) => arr.iter().take(MAX_STRUCT_K_ITEMS).collect(),
             single => vec![single],
+        };
+        let append_mcid_text = |own_text: &mut String, t: &str| {
+            if own_text.len() >= MAX_STRUCT_OWN_TEXT_BYTES {
+                return;
+            }
+            if !own_text.is_empty() && !own_text.ends_with(' ') && !t.starts_with(' ') {
+                own_text.push(' ');
+            }
+            let remaining = MAX_STRUCT_OWN_TEXT_BYTES.saturating_sub(own_text.len());
+            if t.len() <= remaining {
+                own_text.push_str(t);
+            } else {
+                let mut cut = remaining;
+                while cut > 0 && !t.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                own_text.push_str(&t[..cut]);
+            }
         };
         for item in items {
             if *count >= MAX_STRUCT_NODES {
@@ -1010,13 +1030,11 @@ fn parse_struct_elem(
             }
             match item {
                 Object::Integer(mcid) => {
-                    if let Some(pnum) = page_number
+                    if own_text.len() < MAX_STRUCT_OWN_TEXT_BYTES
+                        && let Some(pnum) = page_number
                         && let Some(t) = page_mcid_maps.get(&pnum).and_then(|m| m.get(mcid))
                     {
-                        if !own_text.is_empty() && !own_text.ends_with(' ') && !t.starts_with(' ') {
-                            own_text.push(' ');
-                        }
-                        own_text.push_str(t);
+                        append_mcid_text(&mut own_text, t);
                     }
                 }
                 _ => {
@@ -1035,17 +1053,12 @@ fn parse_struct_elem(
                             .ok()
                             .and_then(|pid| page_id_to_num.get(&pid).copied())
                             .or(page_number);
-                        if let Some(pnum) = mcr_page
+                        if own_text.len() < MAX_STRUCT_OWN_TEXT_BYTES
+                            && let Some(pnum) = mcr_page
                             && let Ok(mcid) = d.get_deref(b"MCID", doc).and_then(Object::as_i64)
                             && let Some(t) = page_mcid_maps.get(&pnum).and_then(|m| m.get(&mcid))
                         {
-                            if !own_text.is_empty()
-                                && !own_text.ends_with(' ')
-                                && !t.starts_with(' ')
-                            {
-                                own_text.push(' ');
-                            }
-                            own_text.push_str(t);
+                            append_mcid_text(&mut own_text, t);
                         }
                     } else if let Some(child) = parse_struct_elem(
                         doc,
@@ -1390,7 +1403,8 @@ fn normalize_extracted_text(raw: &str) -> String {
 fn format_pdf_date(raw: &str) -> String {
     let trimmed = raw.trim();
     let body = trimmed.strip_prefix("D:").unwrap_or(trimmed);
-    if body.len() >= 14 && body[..14].chars().all(|c| c.is_ascii_digit()) {
+    let body_bytes = body.as_bytes();
+    if body_bytes.len() >= 14 && body_bytes[..14].iter().all(u8::is_ascii_digit) {
         let base = format!(
             "{}-{}-{} {}:{}:{}",
             &body[0..4],
@@ -1408,7 +1422,11 @@ fn format_pdf_date(raw: &str) -> String {
             return format!("{base}Z");
         }
         let clean_tz = tz.replace('\'', "");
-        if clean_tz.len() >= 5 && matches!(clean_tz.as_bytes()[0], b'+' | b'-') {
+        let tz_bytes = clean_tz.as_bytes();
+        if tz_bytes.len() >= 5
+            && matches!(tz_bytes[0], b'+' | b'-')
+            && tz_bytes[1..5].iter().all(u8::is_ascii_digit)
+        {
             return format!("{base} {}:{}", &clean_tz[0..3], &clean_tz[3..5]);
         }
         return format!("{base} {clean_tz}");
@@ -1465,6 +1483,19 @@ mod tests {
                 b"<rsm:CrossIndustryInvoice/>",
             ),
             Some("facturx-xml")
+        );
+    }
+
+    #[test]
+    fn format_pdf_date_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(format_pdf_date("D:2026年12月31日"), "D:2026年12月31日");
+        assert_eq!(
+            format_pdf_date("D:20261231235959+あいう"),
+            "2026-12-31 23:59:59 +あいう"
+        );
+        assert_eq!(
+            format_pdf_date("D:20261231235959+09'00'"),
+            "2026-12-31 23:59:59 +09:00"
         );
     }
 }

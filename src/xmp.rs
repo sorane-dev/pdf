@@ -229,7 +229,7 @@ fn unescape_xml_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
+        if let Some(semi) = after.as_bytes().iter().take(12).position(|&b| b == b';') {
             let ent = &after[..semi];
             let decoded = match ent {
                 "amp" => Some('&'),
@@ -302,5 +302,13 @@ mod tests {
         assert_eq!(pdfa4.rev.as_deref(), Some("2020"));
         assert_eq!(pdfa4.label, "PDF/A-4F");
         assert_eq!(m4.producer.as_deref(), Some("PDF/A-4 Engine"));
+    }
+
+    #[test]
+    fn unescape_xml_entities_is_linear_on_repeated_ampersands() {
+        let evil = "&".repeat(100_000);
+        let decoded = unescape_xml_entities(&evil);
+        assert_eq!(decoded.len(), 100_000);
+        assert_eq!(unescape_xml_entities("A &amp; &#x42; &#67;"), "A & B C");
     }
 }

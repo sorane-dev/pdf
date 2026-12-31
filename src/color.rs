@@ -148,8 +148,20 @@ impl PdfColorSpace {
             }
             Self::Lab { white_point, range } => {
                 let l_star = comps.first()?.clamp(0.0, 100.0);
-                let a_star = comps.get(1)?.clamp(range[0], range[1]);
-                let b_star = comps.get(2)?.clamp(range[2], range[3]);
+                let a_min = range[0].min(range[1]);
+                let a_max = range[0].max(range[1]);
+                let b_min = range[2].min(range[3]);
+                let b_max = range[2].max(range[3]);
+                let a_star = if a_min <= a_max {
+                    comps.get(1)?.clamp(a_min, a_max)
+                } else {
+                    *comps.get(1)?
+                };
+                let b_star = if b_min <= b_max {
+                    comps.get(2)?.clamp(b_min, b_max)
+                } else {
+                    *comps.get(2)?
+                };
                 let m = (l_star + 16.0) / 116.0;
                 let l = m + a_star / 500.0;
                 let n = m - b_star / 200.0;
@@ -319,8 +331,14 @@ fn resolve_color_space_inner(
                 b"Lab" => {
                     let dict = resolve_dict(doc, arr.get(1)?)?;
                     let wp = read_f64_3(doc, dict, b"WhitePoint").unwrap_or([0.9505, 1.0, 1.089]);
-                    let range =
+                    let raw_range =
                         read_f64_4(doc, dict, b"Range").unwrap_or([-100.0, 100.0, -100.0, 100.0]);
+                    let range = [
+                        raw_range[0].min(raw_range[1]),
+                        raw_range[0].max(raw_range[1]),
+                        raw_range[2].min(raw_range[3]),
+                        raw_range[2].max(raw_range[3]),
+                    ];
                     Some(PdfColorSpace::Lab {
                         white_point: wp,
                         range,
@@ -1264,18 +1282,14 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
         "idiv" => {
             let b = stack.pop()?.as_num()? as i64;
             let a = stack.pop()?.as_num()? as i64;
-            if b == 0 {
-                return None;
-            }
-            stack.push(PsVal::Num((a / b) as f64));
+            let q = a.checked_div(b)?;
+            stack.push(PsVal::Num(q as f64));
         }
         "mod" => {
             let b = stack.pop()?.as_num()? as i64;
             let a = stack.pop()?.as_num()? as i64;
-            if b == 0 {
-                return None;
-            }
-            stack.push(PsVal::Num((a % b) as f64));
+            let r = a.checked_rem(b)?;
+            stack.push(PsVal::Num(r as f64));
         }
         "neg" => {
             let a = stack.pop()?.as_num()?;
@@ -1417,7 +1431,7 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
             let res = if shift >= 0 {
                 a.wrapping_shl((shift as u32).min(63))
             } else {
-                ((a as u64).wrapping_shr((-shift as u32).min(63))) as i64
+                ((a as u64).wrapping_shr(shift.unsigned_abs().min(63))) as i64
             };
             stack.push(PsVal::Num(res as f64));
         }
@@ -1604,5 +1618,47 @@ mod tests {
         assert_eq!(lab.to_rgb(&[0.0, 0.0, 0.0]), Some([0, 0, 0]));
         let red = lab.to_rgb(&[53.23, 80.11, 67.22]).expect("Lab red");
         assert!(red[0] > 240 && red[1] < 20 && red[2] < 20, "got {red:?}");
+    }
+
+    #[test]
+    fn inverted_lab_range_and_ps_arithmetic_extremes_never_panic() {
+        let mut doc = Document::with_version("1.7");
+        let lab_arr = Object::Array(vec![
+            Object::Name(b"Lab".to_vec()),
+            Object::Dictionary(Dictionary::from_iter([
+                (
+                    "WhitePoint",
+                    Object::Array(vec![0.9505.into(), 1.0.into(), 1.089.into()]),
+                ),
+                (
+                    "Range",
+                    Object::Array(vec![
+                        100.0.into(),
+                        (-100.0).into(),
+                        50.0.into(),
+                        (-50.0).into(),
+                    ]),
+                ),
+            ])),
+        ]);
+        let cs = resolve_color_space(&doc, None, &lab_arr).expect("resolve inverted Lab");
+        assert!(cs.to_rgb(&[50.0, 20.0, -10.0]).is_some());
+
+        // Direct inverted/NaN Lab also must not panic
+        let nan_lab = PdfColorSpace::Lab {
+            white_point: [0.9505, 1.0, 1.089],
+            range: [100.0, -100.0, f64::NAN, 100.0],
+        };
+        assert!(nan_lab.to_rgb(&[50.0, 0.0, 0.0]).is_some());
+
+        // PostScript idiv/mod on i64::MIN / -1 and bitshift on i32::MIN must not panic
+        let mut st = vec![PsVal::Num(-1e30), PsVal::Num(-1.0)];
+        assert!(exec_ps_op("idiv", &mut st).is_none());
+        let mut st = vec![PsVal::Num(-1e30), PsVal::Num(-1.0)];
+        assert!(exec_ps_op("mod", &mut st).is_none());
+        let mut st = vec![PsVal::Num(12345.0), PsVal::Num(-1e20)];
+        assert!(exec_ps_op("bitshift", &mut st).is_some());
+
+        let _ = &mut doc;
     }
 }

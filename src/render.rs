@@ -32,8 +32,11 @@ use super::{
 use crate::util::{decode_pdf_text_string, escape_xml};
 
 const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PAGE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_RASTER_PIXELS: usize = 16_000_000;
 const MAX_EMBEDDED_FONT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_EMBEDDED_FONT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CID_TO_GID_BYTES: usize = 131_072;
 const MAX_OPS_PER_PAGE: usize = 150_000;
 const MAX_FORM_DEPTH: usize = 8;
@@ -462,6 +465,9 @@ struct PageRenderer<'a, 'c> {
     geom: PageGeometry,
     body: String,
     defs: String,
+    saved_body_bytes: usize,
+    decompressed_bytes: usize,
+    stream_cache: BTreeMap<ObjectId, Arc<Vec<u8>>>,
     glyph_defs: BTreeMap<(ObjectId, usize), String>,
     glyph_seq: usize,
     diagnostics: Vec<String>,
@@ -500,6 +506,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             geom,
             body: String::with_capacity(4096),
             defs: String::new(),
+            saved_body_bytes: 0,
+            decompressed_bytes: 0,
+            stream_cache: BTreeMap::new(),
             glyph_defs: BTreeMap::new(),
             glyph_seq: 0,
             diagnostics: Vec::new(),
@@ -523,6 +532,41 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             mc_oc_stack: Vec::new(),
             last_t3_wx: None,
         }
+    }
+
+    fn svg_budget_exhausted(&self) -> bool {
+        self.body
+            .len()
+            .saturating_add(self.defs.len())
+            .saturating_add(self.saved_body_bytes)
+            >= MAX_SVG_BYTES
+    }
+
+    fn decompress_stream_with_budget(
+        &mut self,
+        stream: &Stream,
+        obj_id: Option<ObjectId>,
+        max_single: usize,
+    ) -> Option<Arc<Vec<u8>>> {
+        if let Some(id) = obj_id
+            && let Some(cached) = self.stream_cache.get(&id)
+        {
+            return Some(Arc::clone(cached));
+        }
+        let remaining = MAX_PAGE_DECOMPRESSED_BYTES.saturating_sub(self.decompressed_bytes);
+        if remaining == 0 {
+            return None;
+        }
+        let limit = max_single.min(remaining);
+        let bytes = stream.decompressed_content_with_limit(limit).ok()?;
+        self.decompressed_bytes = self.decompressed_bytes.saturating_add(bytes.len());
+        let arc = Arc::new(bytes);
+        if let Some(id) = obj_id
+            && self.stream_cache.len() < 1024
+        {
+            self.stream_cache.insert(id, Arc::clone(&arc));
+        }
+        Some(arc)
     }
 
     fn note(&mut self, msg: impl Into<String>) {
@@ -573,7 +617,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
     /// Intersect the current clipping path with a path `d` using `clip_rule`.
     fn push_clip_path(&mut self, d: &str, clip_rule: &str) {
         let trimmed = d.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || self.svg_budget_exhausted() {
             return;
         }
         self.clip_seq += 1;
@@ -610,7 +654,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>,
         depth: usize,
     ) {
-        if depth > MAX_FORM_DEPTH || self.body.len() >= MAX_SVG_BYTES {
+        if depth > MAX_FORM_DEPTH || self.svg_budget_exhausted() {
             return;
         }
         let Ok(content) = Content::decode(stream_bytes) else {
@@ -619,7 +663,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         };
 
         for op in &content.operations {
-            if self.ops_executed >= MAX_OPS_PER_PAGE || self.body.len() >= MAX_SVG_BYTES {
+            if self.ops_executed >= MAX_OPS_PER_PAGE || self.svg_budget_exhausted() {
                 self.note("描画命令数の上限に達したため以降を省略しました");
                 break;
             }
@@ -1114,7 +1158,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         parent_fonts: &BTreeMap<Vec<u8>, FontInfo<'a>>,
         depth: usize,
     ) -> Option<String> {
-        if depth > MAX_FORM_DEPTH {
+        if depth > MAX_FORM_DEPTH || self.svg_budget_exhausted() {
             return None;
         }
         let res = resources?;
@@ -1122,6 +1166,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             .get_deref(b"Pattern", self.doc)
             .and_then(Object::as_dict)
             .ok()?;
+        let pat_id = pat_map.get(name).ok().and_then(|o| o.as_reference().ok());
         let pat_obj = pat_map.get_deref(name, self.doc).ok()?;
         let (pat_dict, pat_stream) = match pat_obj {
             Object::Dictionary(d) => (d, None),
@@ -1163,6 +1208,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 self.state.ctm = saved_ctm;
                 if let Some((gid, _)) = res_gid {
                     if pat_ca < 0.995 {
+                        if self.svg_budget_exhausted() {
+                            return None;
+                        }
                         self.pattern_seq += 1;
                         let pid = format!("pat{}", self.pattern_seq);
                         let vw = self.geom.view_width;
@@ -1199,6 +1247,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 } else {
                     String::new()
                 };
+                if self.svg_budget_exhausted() {
+                    return None;
+                }
                 self.pattern_seq += 1;
                 let pid = format!("pat{}", self.pattern_seq);
                 let vw = self.geom.view_width;
@@ -1242,9 +1293,8 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     .map(f64::abs)
                     .filter(|&v| v > 1e-3)
                     .unwrap_or(bbox_h);
-                let pat_bytes = stream
-                    .decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
-                    .ok()?;
+                let pat_bytes =
+                    self.decompress_stream_with_budget(stream, pat_id, MAX_PAGE_CONTENT_BYTES)?;
 
                 let own_res = pat_dict
                     .get_deref(b"Resources", self.doc)
@@ -1254,6 +1304,8 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
 
                 // Render tiling cell into a temporary buffer in pattern user space
                 let saved_body = std::mem::take(&mut self.body);
+                let saved_len = saved_body.len();
+                self.saved_body_bytes = self.saved_body_bytes.saturating_add(saved_len);
                 let saved_state = self.state.clone();
                 let saved_geom = self.geom;
 
@@ -1280,10 +1332,11 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     self.run_stream(&pat_bytes, pat_res, parent_fonts, depth + 1);
                 }
                 let cell_body = std::mem::replace(&mut self.body, saved_body);
+                self.saved_body_bytes = self.saved_body_bytes.saturating_sub(saved_len);
                 self.state = saved_state;
                 self.geom = saved_geom;
 
-                if cell_body.trim().is_empty() {
+                if cell_body.trim().is_empty() || self.svg_budget_exhausted() {
                     return None;
                 }
                 self.pattern_seq += 1;
@@ -1325,6 +1378,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         shading_dict: &Dictionary,
         resources: Option<&Dictionary>,
     ) -> Option<(String, Arc<PdfColorSpace>)> {
+        if self.svg_budget_exhausted() {
+            return None;
+        }
         let shading_type = shading_dict
             .get_deref(b"ShadingType", self.doc)
             .and_then(Object::as_i64)
@@ -1608,12 +1664,18 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 Object::Name(n) if n == b"None" => {
                     self.state.smask_id = None;
                 }
-                Object::Dictionary(sm_dict) if depth < MAX_FORM_DEPTH => {
+                Object::Dictionary(sm_dict)
+                    if depth < MAX_FORM_DEPTH && !self.svg_budget_exhausted() =>
+                {
+                    let g_id = sm_dict.get(b"G").ok().and_then(|o| o.as_reference().ok());
                     if let Ok(g_stream) = sm_dict
                         .get_deref(b"G", self.doc)
                         .and_then(Object::as_stream)
-                        && let Ok(bytes) =
-                            g_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
+                        && let Some(bytes) = self.decompress_stream_with_budget(
+                            g_stream,
+                            g_id,
+                            MAX_PAGE_CONTENT_BYTES,
+                        )
                     {
                         let is_alpha_mask = sm_dict
                             .get_deref(b"S", self.doc)
@@ -1699,6 +1761,8 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                         };
 
                         let saved_body = std::mem::take(&mut self.body);
+                        let saved_len = saved_body.len();
+                        self.saved_body_bytes = self.saved_body_bytes.saturating_add(saved_len);
                         let saved_state = self.state.clone();
                         self.state.smask_id = None;
                         self.state.blend_mode = None;
@@ -1728,8 +1792,11 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                             self.run_stream(&bytes, mask_res, parent_fonts, depth + 1);
                         }
                         let mask_body = std::mem::replace(&mut self.body, saved_body);
+                        self.saved_body_bytes = self.saved_body_bytes.saturating_sub(saved_len);
                         self.state = saved_state;
-                        if !mask_body.trim().is_empty() || bc_rect.is_some() {
+                        if (!mask_body.trim().is_empty() || bc_rect.is_some())
+                            && !self.svg_budget_exhausted()
+                        {
                             self.mask_seq += 1;
                             let mid = format!("sm{}", self.mask_seq);
                             let type_attrs = if is_alpha_mask {
@@ -1859,7 +1926,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
 
     fn flush_text_clip(&mut self) {
         let content = std::mem::take(&mut self.text_clip_buf);
-        if content.trim().is_empty() {
+        if content.trim().is_empty() || self.svg_budget_exhausted() {
             return;
         }
         self.clip_seq += 1;
@@ -1984,7 +2051,11 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 }
                 Object::Integer(n) => {
                     let shift = -(*n as f64) / 1000.0 * font_sz;
-                    let should_split = if is_vert { n.abs() > 220 } else { *n < -220 };
+                    let should_split = if is_vert {
+                        n.unsigned_abs() > 220
+                    } else {
+                        *n < -220
+                    };
                     if should_split {
                         if !combined.is_empty() {
                             self.emit_svg_text(&combined, start_tm, font, false);
@@ -2112,7 +2183,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         let scale_x = t3.font_matrix.0[0].abs().max(1e-6);
 
         for &b in bytes {
-            if self.body.len() >= MAX_SVG_BYTES {
+            if self.svg_budget_exhausted() {
                 break;
             }
             let glyph_name = font.encoding_names.get(&b).map(String::as_str).or_else(|| {
@@ -2126,8 +2197,11 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             if let Some(name) = glyph_name
                 && let Some(&proc_id) = t3.char_procs.get(name)
                 && let Ok(proc_stream) = self.doc.get_object(proc_id).and_then(Object::as_stream)
-                && let Ok(proc_bytes) =
-                    proc_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
+                && let Some(proc_bytes) = self.decompress_stream_with_budget(
+                    proc_stream,
+                    Some(proc_id),
+                    MAX_PAGE_CONTENT_BYTES,
+                )
             {
                 let saved_state = self.state.clone();
                 let saved_in_text = self.in_text;
@@ -2231,7 +2305,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         let state_attrs = self.paint_state_attrs();
 
         for code in codes {
-            if self.body.len() >= MAX_SVG_BYTES {
+            if self.svg_budget_exhausted() {
                 break;
             }
             let gid = resolve_embedded_gid(embedded, font, code);
@@ -2335,7 +2409,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         }
 
         // Emit an invisible selectable/searchable SVG text overlay for embedded vector runs
-        if self.oc_hidden_depth == 0 && (do_fill || do_stroke) && self.body.len() < MAX_SVG_BYTES {
+        if self.oc_hidden_depth == 0 && (do_fill || do_stroke) && !self.svg_budget_exhausted() {
             let decoded = decode_pdf_run(bytes, Some(font));
             if !decoded.trim().is_empty() {
                 self.emit_svg_text(&decoded, start_tm, Some(font), true);
@@ -2454,6 +2528,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         else {
             return;
         };
+        let xobj_id = xobjs.get(name).ok().and_then(|o| o.as_reference().ok());
         let Ok(stream) = xobjs.get_deref(name, self.doc).and_then(Object::as_stream) else {
             return;
         };
@@ -2470,6 +2545,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
 
         match subtype {
             Some(b"Form") => {
+                if self.svg_budget_exhausted() {
+                    return;
+                }
                 let saved = self.state.clone();
                 let group_dict = stream
                     .dict
@@ -2527,7 +2605,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     self.state.smask_id = None;
                 }
                 let saved_body = if wrap_group {
-                    Some(std::mem::take(&mut self.body))
+                    let sb = std::mem::take(&mut self.body);
+                    self.saved_body_bytes = self.saved_body_bytes.saturating_add(sb.len());
+                    Some(sb)
                 } else {
                     None
                 };
@@ -2538,7 +2618,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     .and_then(Object::as_dict)
                     .ok();
                 let form_res = own_res.or(resources);
-                if let Ok(bytes) = stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES) {
+                if let Some(bytes) =
+                    self.decompress_stream_with_budget(stream, xobj_id, MAX_PAGE_CONTENT_BYTES)
+                {
                     if let Some(own) = own_res {
                         let mut merged = build_font_map(self.doc, resources);
                         for (k, v) in build_font_map(self.doc, Some(own)) {
@@ -2550,7 +2632,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     }
                 }
                 if let Some(prev_body) = saved_body {
+                    let prev_len = prev_body.len();
                     let group_body = std::mem::replace(&mut self.body, prev_body);
+                    self.saved_body_bytes = self.saved_body_bytes.saturating_sub(prev_len);
                     if !group_body.trim().is_empty() {
                         let mut g_attrs = String::new();
                         if outer_alpha < 0.999 {
@@ -2585,7 +2669,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
     }
 
     fn draw_image_xobject(&mut self, stream: &Stream, resources: Option<&Dictionary>) {
-        if self.oc_hidden_depth > 0 {
+        if self.oc_hidden_depth > 0 || self.svg_budget_exhausted() {
             return;
         }
         // PDF images map image top-left (0,0)..bottom-right (1,1) onto PDF unit square [0,0]..[1,1]
@@ -2957,7 +3041,8 @@ impl<'a> PageRenderer<'a, '_> {
                     .or(acroform_dr)
                     .or(page_resources);
                 let ap_fonts = build_font_map(self.doc, ap_res);
-                if let Ok(bytes) = ap_stream.decompressed_content_with_limit(MAX_PAGE_CONTENT_BYTES)
+                if let Some(bytes) =
+                    self.decompress_stream_with_budget(ap_stream, None, MAX_PAGE_CONTENT_BYTES)
                 {
                     self.run_stream(&bytes, ap_res, &ap_fonts, 1);
                 }
@@ -3719,10 +3804,17 @@ fn load_embedded_font_buffers_for_pages(
     }
 
     let mut buffers = BTreeMap::new();
+    let mut total_font_bytes = 0usize;
     for id in font_ids {
+        let remaining = MAX_TOTAL_EMBEDDED_FONT_BYTES.saturating_sub(total_font_bytes);
+        if remaining == 0 {
+            break;
+        }
+        let limit = MAX_EMBEDDED_FONT_BYTES.min(remaining);
         if let Ok(Object::Stream(s)) = doc.get_object(id)
-            && let Ok(bytes) = s.decompressed_content_with_limit(MAX_EMBEDDED_FONT_BYTES)
+            && let Ok(bytes) = s.decompressed_content_with_limit(limit)
         {
+            total_font_bytes = total_font_bytes.saturating_add(bytes.len());
             buffers.insert(id, bytes);
         }
     }
@@ -4174,7 +4266,8 @@ fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> FontInfo<'a> {
         {
             for (offset, w_obj) in widths_arr.iter().take(256).enumerate() {
                 if let Some(w) = obj_f64(w_obj)
-                    && let Ok(code) = u16::try_from(first_char + offset as i64)
+                    && let Some(sum) = first_char.checked_add(offset as i64)
+                    && let Ok(code) = u16::try_from(sum)
                 {
                     w0.insert(code, w);
                 }
@@ -4322,7 +4415,8 @@ fn parse_cid_widths(doc: &Document, arr: &[Object], out: &mut BTreeMap<u16, f64>
             Some(Object::Array(widths)) => {
                 for (offset, w_obj) in widths.iter().enumerate() {
                     if let Some(w) = obj_f64(w_obj)
-                        && let Ok(cid) = u16::try_from(first + offset as i64)
+                        && let Some(sum) = first.checked_add(offset as i64)
+                        && let Ok(cid) = u16::try_from(sum)
                     {
                         out.insert(cid, w);
                     }
@@ -4334,9 +4428,11 @@ fn parse_cid_widths(doc: &Document, arr: &[Object], out: &mut BTreeMap<u16, f64>
                     obj_f64(last_obj).map(|v| v as i64),
                     arr.get(i + 2).and_then(obj_f64),
                 ) {
-                    let count = (last - first + 1).clamp(0, 4096);
+                    let count = last.saturating_sub(first).saturating_add(1).clamp(0, 4096);
                     for offset in 0..count {
-                        if let Ok(cid) = u16::try_from(first + offset) {
+                        if let Some(sum) = first.checked_add(offset)
+                            && let Ok(cid) = u16::try_from(sum)
+                        {
                             out.insert(cid, w);
                         }
                     }
@@ -4366,7 +4462,8 @@ fn parse_cid_widths_v(doc: &Document, arr: &[Object], out: &mut BTreeMap<u16, (f
                 for (idx, chunk) in vals.as_chunks::<3>().0.iter().enumerate() {
                     if let (Some(w1), Some(vx), Some(vy)) =
                         (obj_f64(&chunk[0]), obj_f64(&chunk[1]), obj_f64(&chunk[2]))
-                        && let Ok(cid) = u16::try_from(first + idx as i64)
+                        && let Some(sum) = first.checked_add(idx as i64)
+                        && let Ok(cid) = u16::try_from(sum)
                     {
                         out.insert(cid, (w1, vx, vy));
                     }
@@ -4380,9 +4477,11 @@ fn parse_cid_widths_v(doc: &Document, arr: &[Object], out: &mut BTreeMap<u16, (f
                     arr.get(i + 3).and_then(obj_f64),
                     arr.get(i + 4).and_then(obj_f64),
                 ) {
-                    let count = (last - first + 1).clamp(0, 4096);
+                    let count = last.saturating_sub(first).saturating_add(1).clamp(0, 4096);
                     for offset in 0..count {
-                        if let Ok(cid) = u16::try_from(first + offset) {
+                        if let Some(sum) = first.checked_add(offset)
+                            && let Ok(cid) = u16::try_from(sum)
+                        {
                             out.insert(cid, (w1, vx, vy));
                         }
                     }
@@ -4777,6 +4876,9 @@ fn encode_image_smask_png(doc: &Document, stream: &Stream) -> Option<String> {
         .and_then(Object::as_i64)
         .ok()
         .filter(|&v| v > 0 && v <= 8192)? as u32;
+    if (mw as usize).checked_mul(mh as usize)? > MAX_RASTER_PIXELS {
+        return None;
+    }
     let alpha = decode_grayscale_mask_samples(doc, smask, mw, mh)?;
     let (out_w, out_h, out_pixels) = downsample_if_large(mw, mh, 1, &alpha, false);
     let png = encode_minimal_png(out_w, out_h, 8, 0, out_w as usize, &out_pixels);
@@ -4790,6 +4892,9 @@ fn decode_grayscale_mask_samples(
     mw: u32,
     mh: u32,
 ) -> Option<Vec<u8>> {
+    if (mw as usize).checked_mul(mh as usize)? > MAX_RASTER_PIXELS {
+        return None;
+    }
     let bpc = mask_stream
         .dict
         .get_deref(b"BitsPerComponent", doc)
@@ -4941,6 +5046,9 @@ fn resolve_image_alpha_plane(
     width: u32,
     height: u32,
 ) -> Option<Vec<u8>> {
+    if (width as usize).checked_mul(height as usize)? > MAX_RASTER_PIXELS {
+        return None;
+    }
     // 1. Soft Mask (/SMask): 0 = transparent, 255 = opaque
     if let Ok(smask) = stream
         .dict
@@ -4959,7 +5067,9 @@ fn resolve_image_alpha_plane(
             .and_then(Object::as_i64)
             .ok()
             .filter(|&v| v > 0 && v <= 8192)? as u32;
-        if let Some(alpha) = decode_grayscale_mask_samples(doc, smask, mw, mh) {
+        if (mw as usize).checked_mul(mh as usize)? <= MAX_RASTER_PIXELS
+            && let Some(alpha) = decode_grayscale_mask_samples(doc, smask, mw, mh)
+        {
             return Some(resample_alpha(&alpha, mw, mh, width, height));
         }
     }
@@ -4981,7 +5091,9 @@ fn resolve_image_alpha_plane(
             .and_then(Object::as_i64)
             .ok()
             .filter(|&v| v > 0 && v <= 8192)? as u32;
-        if let Some(mut bits) = decode_grayscale_mask_samples(doc, mask_stream, mw, mh) {
+        if (mw as usize).checked_mul(mh as usize)? <= MAX_RASTER_PIXELS
+            && let Some(mut bits) = decode_grayscale_mask_samples(doc, mask_stream, mw, mh)
+        {
             // For an explicit 1-bit mask, bit 0 (decoded as 0) means opaque, bit 1 (decoded as 255) means transparent
             for v in &mut bits {
                 *v = 255 - *v;
@@ -5025,11 +5137,51 @@ fn encode_rgb_or_rgba_image(
     if let Some(a_plane) = alpha
         && a_plane.len() == (width as usize) * (height as usize)
     {
-        let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-        for (px, &a) in rgb.as_chunks::<3>().0.iter().zip(a_plane.iter()) {
-            rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
-        }
-        let (out_w, out_h, out_pixels) = downsample_if_large(width, height, 4, &rgba, false);
+        let (out_w, out_h, out_pixels) = if width <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE
+            && height <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE
+        {
+            let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
+            for (px, &a) in rgb.as_chunks::<3>().0.iter().zip(a_plane.iter()) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], a]);
+            }
+            (width, height, rgba)
+        } else {
+            let scale = width
+                .max(height)
+                .div_ceil(MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE)
+                .max(2) as usize;
+            let src_w = width as usize;
+            let src_h = height as usize;
+            let dst_w = src_w.div_ceil(scale);
+            let dst_h = src_h.div_ceil(scale);
+            let mut out = vec![0u8; dst_w * dst_h * 4];
+            for dy in 0..dst_h {
+                let y0 = dy * scale;
+                let y1 = (y0 + scale).min(src_h);
+                for dx in 0..dst_w {
+                    let x0 = dx * scale;
+                    let x1 = (x0 + scale).min(src_w);
+                    let count = ((y1 - y0) * (x1 - x0)) as u32;
+                    let mut sums = [0u32; 4];
+                    for sy in y0..y1 {
+                        let row_px = sy * src_w;
+                        for sx in x0..x1 {
+                            let idx = row_px + sx;
+                            let rgb_off = idx * 3;
+                            sums[0] += u32::from(rgb[rgb_off]);
+                            sums[1] += u32::from(rgb[rgb_off + 1]);
+                            sums[2] += u32::from(rgb[rgb_off + 2]);
+                            sums[3] += u32::from(a_plane[idx]);
+                        }
+                    }
+                    let dst_off = (dy * dst_w + dx) * 4;
+                    for c in 0..4 {
+                        out[dst_off + c] = (sums[c] / count) as u8;
+                    }
+                }
+            }
+            (dst_w as u32, dst_h as u32, out)
+        };
         let png = encode_minimal_png(out_w, out_h, 8, 6, out_w as usize * 4, &out_pixels);
         return ImageRender::DataUri(format!("data:image/png;base64,{}", encode_base64(&png)));
     }
@@ -5071,6 +5223,9 @@ fn raster_stream_to_image(
         .and_then(Object::as_i64)
         .ok()
         .filter(|&v| v > 0 && v <= 8192)? as u32;
+    if (width as usize).checked_mul(height as usize)? > MAX_RASTER_PIXELS {
+        return None;
+    }
     let bpc = stream
         .dict
         .get_deref(b"BitsPerComponent", doc)
@@ -5101,6 +5256,12 @@ fn raster_stream_to_image(
             .and_then(|d| d.get_deref(b"Rows", doc).and_then(Object::as_i64).ok())
             .filter(|&v| v > 0)
             .map_or(height as usize, |v| v as usize);
+        if columns == 0 || columns > 8192 || rows == 0 || rows > 8192 {
+            return None;
+        }
+        if columns.checked_mul(rows)? > MAX_RASTER_PIXELS {
+            return None;
+        }
         let encoded_byte_align = dp
             .and_then(|d| {
                 d.get_deref(b"EncodedByteAlign", doc)
@@ -5125,8 +5286,13 @@ fn raster_stream_to_image(
         )?;
         let row_bytes = columns.div_ceil(8);
         if is_image_mask {
-            let rgba = expand_1bit_mask_to_rgba(columns as u32, rows as u32, &packed, fill_rgb);
-            let png = encode_minimal_png(columns as u32, rows as u32, 8, 6, columns * 4, &rgba);
+            let (out_w, out_h, rgba) = expand_1bit_mask_to_rgba_downsampled(
+                columns as u32,
+                rows as u32,
+                &packed,
+                fill_rgb,
+            );
+            let png = encode_minimal_png(out_w, out_h, 8, 6, out_w as usize * 4, &rgba);
             return Some(ImageRender::DataUri(format!(
                 "data:image/png;base64,{}",
                 encode_base64(&png)
@@ -5135,14 +5301,22 @@ fn raster_stream_to_image(
         if packed.len() < row_bytes * rows {
             packed.resize(row_bytes * rows, 0xFF);
         }
-        let png = encode_minimal_png(
-            columns as u32,
-            rows as u32,
-            1,
-            0,
-            row_bytes,
-            &packed[..row_bytes * rows],
-        );
+        let png = if columns > MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE as usize
+            || rows > MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE as usize
+        {
+            let (out_w, out_h, gray) =
+                downsample_1bit_gray(columns as u32, rows as u32, &packed[..row_bytes * rows]);
+            encode_minimal_png(out_w, out_h, 8, 0, out_w as usize, &gray)
+        } else {
+            encode_minimal_png(
+                columns as u32,
+                rows as u32,
+                1,
+                0,
+                row_bytes,
+                &packed[..row_bytes * rows],
+            )
+        };
         return Some(ImageRender::DataUri(format!(
             "data:image/png;base64,{}",
             encode_base64(&png)
@@ -5166,8 +5340,9 @@ fn raster_stream_to_image(
                 *b = !*b;
             }
         }
-        let rgba = expand_1bit_mask_to_rgba(width, height, &packed, fill_rgb);
-        let png = encode_minimal_png(width, height, 8, 6, width as usize * 4, &rgba);
+        let (out_w, out_h, rgba) =
+            expand_1bit_mask_to_rgba_downsampled(width, height, &packed, fill_rgb);
+        let png = encode_minimal_png(out_w, out_h, 8, 6, out_w as usize * 4, &rgba);
         return Some(ImageRender::DataUri(format!(
             "data:image/png;base64,{}",
             encode_base64(&png)
@@ -5211,7 +5386,14 @@ fn raster_stream_to_image(
                 *b = !*b;
             }
         }
-        let png = encode_minimal_png(width, height, 1, 0, row_bytes, &packed);
+        let png = if width > MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE
+            || height > MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE
+        {
+            let (out_w, out_h, gray) = downsample_1bit_gray(width, height, &packed);
+            encode_minimal_png(out_w, out_h, 8, 0, out_w as usize, &gray)
+        } else {
+            encode_minimal_png(width, height, 1, 0, row_bytes, &packed)
+        };
         return Some(ImageRender::DataUri(format!(
             "data:image/png;base64,{}",
             encode_base64(&png)
@@ -5289,9 +5471,21 @@ fn raster_stream_to_image(
         return None;
     }
     let max_sample = ((1u32 << bpc_usize) - 1) as f64;
-    let mut rgb = Vec::with_capacity(w.checked_mul(h)?.checked_mul(3)?);
-    let mut eff_alpha: Option<Vec<u8>> = if alpha_plane.is_some() || color_key_mask.is_some() {
-        Some(alpha_plane.unwrap_or_else(|| vec![255u8; w * h]))
+    let scale =
+        if width <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE && height <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE {
+            1usize
+        } else {
+            width
+                .max(height)
+                .div_ceil(MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE)
+                .max(2) as usize
+        };
+    let dst_w = w.div_ceil(scale);
+    let dst_h = h.div_ceil(scale);
+    let mut rgb = Vec::with_capacity(dst_w.checked_mul(dst_h)?.checked_mul(3)?);
+    let has_alpha = alpha_plane.is_some() || color_key_mask.is_some();
+    let mut eff_alpha: Option<Vec<u8>> = if has_alpha {
+        Some(Vec::with_capacity(dst_w.checked_mul(dst_h)?))
     } else {
         None
     };
@@ -5299,9 +5493,11 @@ fn raster_stream_to_image(
     let matte = resolve_smask_matte(doc, stream);
     let mut raw_samples = vec![0u16; n_comps];
     let mut mapped = vec![0.0f64; n_comps];
-    for y in 0..h {
+    for dy in 0..dst_h {
+        let y = (dy * scale).min(h - 1);
         let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        for x in 0..w {
+        for dx in 0..dst_w {
+            let x = (dx * scale).min(w - 1);
             let px_idx = y * w + x;
             for c in 0..n_comps {
                 let sample_idx = x * n_comps + c;
@@ -5323,9 +5519,13 @@ fn raster_stream_to_image(
                 let (d0, d1) = decode[c];
                 mapped[c] = d0 + (f64::from(s_val) / max_sample) * (d1 - d0);
             }
-            if let (Some(m_arr), Some(a_buf)) = (matte.as_deref(), eff_alpha.as_deref())
+            let mut a_byte = alpha_plane
+                .as_deref()
+                .and_then(|a_buf| a_buf.get(px_idx).copied())
+                .unwrap_or(255);
+            if let Some(m_arr) = matte.as_deref()
+                && has_alpha
                 && m_arr.len() >= n_comps
-                && let Some(&a_byte) = a_buf.get(px_idx)
                 && a_byte > 0
                 && a_byte < 255
             {
@@ -5338,11 +5538,14 @@ fn raster_stream_to_image(
                     mapped[c] = ((mapped[c] - m) / a + m).clamp(lo, hi);
                 }
             }
-            if let (Some(ck), Some(a_buf)) = (color_key_mask.as_deref(), eff_alpha.as_mut())
+            if let Some(ck) = color_key_mask.as_deref()
                 && ck.len() >= n_comps
                 && (0..n_comps).all(|c| raw_samples[c] >= ck[c].0 && raw_samples[c] <= ck[c].1)
             {
-                a_buf[px_idx] = 0;
+                a_byte = 0;
+            }
+            if let Some(ref mut a_out) = eff_alpha {
+                a_out.push(a_byte);
             }
             let px = cs.to_rgb(&mapped).unwrap_or([0, 0, 0]);
             rgb.extend_from_slice(&px);
@@ -5350,8 +5553,8 @@ fn raster_stream_to_image(
     }
 
     Some(encode_rgb_or_rgba_image(
-        width,
-        height,
+        dst_w as u32,
+        dst_h as u32,
         &rgb,
         eff_alpha.as_deref(),
     ))
@@ -5634,20 +5837,17 @@ fn decode_jbig2_to_image(
 
     if is_image_mask {
         // Default /Decode [0 1]: 0 (black) paints fill_rgb, 255 (white) is transparent.
-        let mut rgba = Vec::with_capacity(
-            (width as usize)
-                .checked_mul(height as usize)?
-                .checked_mul(4)?,
-        );
-        for &g in &gray {
-            if g < 128 {
-                rgba.extend_from_slice(&[fill_rgb[0], fill_rgb[1], fill_rgb[2], 255]);
+        let (out_w, out_h, sampled_gray) = downsample_if_large(width, height, 1, &gray, false);
+        let mut rgba = Vec::with_capacity((out_w as usize) * (out_h as usize) * 4);
+        for &g in &sampled_gray {
+            let alpha = 255 - g;
+            if alpha > 0 {
+                rgba.extend_from_slice(&[fill_rgb[0], fill_rgb[1], fill_rgb[2], alpha]);
             } else {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);
             }
         }
-        let (out_w, out_h, out_pixels) = downsample_if_large(width, height, 4, &rgba, false);
-        let png = encode_minimal_png(out_w, out_h, 8, 6, out_w as usize * 4, &out_pixels);
+        let png = encode_minimal_png(out_w, out_h, 8, 6, out_w as usize * 4, &rgba);
         return Some(ImageRender::DataUri(format!(
             "data:image/png;base64,{}",
             encode_base64(&png)
@@ -5710,6 +5910,9 @@ fn decode_indexed_raster(
     }
     let w = width as usize;
     let h = height as usize;
+    if w.checked_mul(h)? > MAX_RASTER_PIXELS {
+        return None;
+    }
     let bpc_usize = bpc as usize;
     let row_bits = w.checked_mul(bpc_usize)?;
     let row_bytes = row_bits.div_ceil(8);
@@ -5719,30 +5922,46 @@ fn decode_indexed_raster(
     }
     let mask = ((1u16 << bpc_usize) - 1) as u8;
     let max_idx = palette_rgb.len() - 1;
-    let mut rgb = Vec::with_capacity(w.checked_mul(h)?.checked_mul(3)?);
-    let mut eff_alpha: Option<Vec<u8>> = if alpha_plane.is_some() || color_key_mask.is_some() {
-        Some(
-            alpha_plane
-                .map(|a| a.to_vec())
-                .unwrap_or_else(|| vec![255u8; w * h]),
-        )
+    let scale =
+        if width <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE && height <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE {
+            1usize
+        } else {
+            width
+                .max(height)
+                .div_ceil(MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE)
+                .max(2) as usize
+        };
+    let dst_w = w.div_ceil(scale);
+    let dst_h = h.div_ceil(scale);
+    let mut rgb = Vec::with_capacity(dst_w.checked_mul(dst_h)?.checked_mul(3)?);
+    let has_alpha = alpha_plane.is_some() || color_key_mask.is_some();
+    let mut eff_alpha: Option<Vec<u8>> = if has_alpha {
+        Some(Vec::with_capacity(dst_w.checked_mul(dst_h)?))
     } else {
         None
     };
 
-    for y in 0..h {
+    for dy in 0..dst_h {
+        let y = (dy * scale).min(h - 1);
         let row = &raw[y * row_bytes..(y + 1) * row_bytes];
-        for x in 0..w {
+        for dx in 0..dst_w {
+            let x = (dx * scale).min(w - 1);
             let bit_pos = x * bpc_usize;
             let byte = row[bit_pos >> 3];
             let shift = 8 - bpc_usize - (bit_pos & 7);
             let idx = ((byte >> shift) & mask) as usize;
-            if let (Some(ck), Some(a_buf)) = (color_key_mask, eff_alpha.as_mut())
+            let mut a_byte = alpha_plane
+                .and_then(|a_buf| a_buf.get(y * w + x).copied())
+                .unwrap_or(255);
+            if let Some(ck) = color_key_mask
                 && let Some(&(lo, hi)) = ck.first()
                 && idx as u16 >= lo
                 && idx as u16 <= hi
             {
-                a_buf[y * w + x] = 0;
+                a_byte = 0;
+            }
+            if let Some(ref mut a_out) = eff_alpha {
+                a_out.push(a_byte);
             }
             let color = palette_rgb[idx.min(max_idx)];
             rgb.extend_from_slice(&color);
@@ -5750,8 +5969,8 @@ fn decode_indexed_raster(
     }
 
     Some(encode_rgb_or_rgba_image(
-        width,
-        height,
+        dst_w as u32,
+        dst_h as u32,
         &rgb,
         eff_alpha.as_deref(),
     ))
@@ -5777,23 +5996,98 @@ fn extract_decode_parms<'a>(
     }
 }
 
-fn expand_1bit_mask_to_rgba(width: u32, height: u32, packed: &[u8], fill_rgb: [u8; 3]) -> Vec<u8> {
+fn expand_1bit_mask_to_rgba_downsampled(
+    width: u32,
+    height: u32,
+    packed: &[u8],
+    fill_rgb: [u8; 3],
+) -> (u32, u32, Vec<u8>) {
     let w = width as usize;
     let h = height as usize;
     let row_bytes = w.div_ceil(8);
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for y in 0..h {
-        let row = &packed[y * row_bytes..(y + 1) * row_bytes];
-        for x in 0..w {
-            let bit = (row[x >> 3] >> (7 - (x & 7))) & 1;
-            if bit == 0 {
-                rgba.extend_from_slice(&[fill_rgb[0], fill_rgb[1], fill_rgb[2], 255]);
+    if width <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE && height <= MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE {
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let row = &packed[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..w {
+                let bit = (row[x >> 3] >> (7 - (x & 7))) & 1;
+                if bit == 0 {
+                    rgba.extend_from_slice(&[fill_rgb[0], fill_rgb[1], fill_rgb[2], 255]);
+                } else {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        return (width, height, rgba);
+    }
+
+    let scale = width
+        .max(height)
+        .div_ceil(MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE)
+        .max(2) as usize;
+    let dst_w = w.div_ceil(scale);
+    let dst_h = h.div_ceil(scale);
+    let mut rgba = Vec::with_capacity(dst_w * dst_h * 4);
+    for dy in 0..dst_h {
+        let y0 = dy * scale;
+        let y1 = (y0 + scale).min(h);
+        for dx in 0..dst_w {
+            let x0 = dx * scale;
+            let x1 = (x0 + scale).min(w);
+            let total = ((y1 - y0) * (x1 - x0)) as u32;
+            let mut painted = 0u32;
+            for sy in y0..y1 {
+                let row = &packed[sy * row_bytes..(sy + 1) * row_bytes];
+                for sx in x0..x1 {
+                    let bit = (row[sx >> 3] >> (7 - (sx & 7))) & 1;
+                    if bit == 0 {
+                        painted += 1;
+                    }
+                }
+            }
+            let alpha = ((painted * 255) / total) as u8;
+            if alpha > 0 {
+                rgba.extend_from_slice(&[fill_rgb[0], fill_rgb[1], fill_rgb[2], alpha]);
             } else {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);
             }
         }
     }
-    rgba
+    (dst_w as u32, dst_h as u32, rgba)
+}
+
+fn downsample_1bit_gray(width: u32, height: u32, packed: &[u8]) -> (u32, u32, Vec<u8>) {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.div_ceil(8);
+    let scale = width
+        .max(height)
+        .div_ceil(MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE)
+        .max(2) as usize;
+    let dst_w = w.div_ceil(scale);
+    let dst_h = h.div_ceil(scale);
+    let mut gray = Vec::with_capacity(dst_w * dst_h);
+    for dy in 0..dst_h {
+        let y0 = dy * scale;
+        let y1 = (y0 + scale).min(h);
+        for dx in 0..dst_w {
+            let x0 = dx * scale;
+            let x1 = (x0 + scale).min(w);
+            let total = ((y1 - y0) * (x1 - x0)) as u32;
+            let mut white = 0u32;
+            for sy in y0..y1 {
+                let row = &packed[sy * row_bytes..(sy + 1) * row_bytes];
+                for sx in x0..x1 {
+                    let bit = (row[sx >> 3] >> (7 - (sx & 7))) & 1;
+                    if bit != 0 {
+                        white += 1;
+                    }
+                }
+            }
+            gray.push(((white * 255) / total) as u8);
+        }
+    }
+    (dst_w as u32, dst_h as u32, gray)
 }
 
 /// 2x box downsample large images (>1600px) so 300dpi scanned pages stay crisp and compact.

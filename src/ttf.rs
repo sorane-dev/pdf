@@ -629,7 +629,9 @@ fn lookup_cmap_subtable(sub: &[u8], codepoint: u32) -> Option<usize> {
                     lo = mid + 1;
                 } else {
                     let start_gid = read_u32_be(sub, off + 8)?;
-                    let gid = (start_gid + (codepoint - start)) as usize;
+                    let gid = start_gid
+                        .checked_add(codepoint - start)
+                        .and_then(|v| usize::try_from(v).ok())?;
                     return (gid != 0).then_some(gid);
                 }
             }
@@ -651,17 +653,20 @@ fn mul_mat6(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
 }
 
 fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    let b = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let b = data.get(off..end)?;
     Some(u16::from_be_bytes([b[0], b[1]]))
 }
 
 fn read_i16_be(data: &[u8], off: usize) -> Option<i16> {
-    let b = data.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let b = data.get(off..end)?;
     Some(i16::from_be_bytes([b[0], b[1]]))
 }
 
 fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    let b = data.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let b = data.get(off..end)?;
     Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
