@@ -318,3 +318,19 @@ fn sorane_pdf_cli_inspect_and_render_with_password_and_labels() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn sorane_pdf_cli_enforces_bounded_file_read() {
+    let bin = env!("CARGO_BIN_EXE_sorane-pdf");
+    let out = Command::new(bin)
+        .args(["inspect", "/dev/zero"])
+        .output()
+        .expect("run inspect /dev/zero");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("exceeds maximum CLI input limit"),
+        "unexpected stderr: {stderr}"
+    );
+}

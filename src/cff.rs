@@ -60,16 +60,18 @@ impl<'a> CffIndex<'a> {
     }
 
     fn parse(data: &'a [u8], offset: usize) -> Option<(Self, usize)> {
-        let count_bytes = data.get(offset..offset + 2)?;
+        let end = offset.checked_add(2)?;
+        let count_bytes = data.get(offset..end)?;
         let count = usize::from(u16::from_be_bytes([count_bytes[0], count_bytes[1]]));
         if count == 0 {
-            return Some((Self::empty(), offset + 2));
+            return Some((Self::empty(), end));
         }
-        Self::parse_body(data, offset + 2, count)
+        Self::parse_body(data, end, count)
     }
 
     fn parse_cff2(data: &'a [u8], offset: usize) -> Option<(Self, usize)> {
-        let count_bytes = data.get(offset..offset + 4)?;
+        let end = offset.checked_add(4)?;
+        let count_bytes = data.get(offset..end)?;
         let count = u32::from_be_bytes([
             count_bytes[0],
             count_bytes[1],
@@ -77,9 +79,9 @@ impl<'a> CffIndex<'a> {
             count_bytes[3],
         ]) as usize;
         if count == 0 {
-            return Some((Self::empty(), offset + 4));
+            return Some((Self::empty(), end));
         }
-        Self::parse_body(data, offset + 4, count)
+        Self::parse_body(data, end, count)
     }
 
     fn parse_body(data: &'a [u8], off_size_pos: usize, count: usize) -> Option<(Self, usize)> {
@@ -90,8 +92,8 @@ impl<'a> CffIndex<'a> {
         if !(1..=4).contains(&off_size) {
             return None;
         }
-        let offsets_start = off_size_pos + 1;
-        let offsets_len = (count + 1).checked_mul(off_size)?;
+        let offsets_start = off_size_pos.checked_add(1)?;
+        let offsets_len = count.checked_add(1)?.checked_mul(off_size)?;
         let offsets_end = offsets_start.checked_add(offsets_len)?;
         let offsets = data.get(offsets_start..offsets_end)?;
         let last_off = read_offset(offsets, count, off_size)?;
@@ -117,7 +119,7 @@ impl<'a> CffIndex<'a> {
             return None;
         }
         let start = read_offset(self.offsets, idx, self.off_size)?.checked_sub(1)?;
-        let end = read_offset(self.offsets, idx + 1, self.off_size)?.checked_sub(1)?;
+        let end = read_offset(self.offsets, idx.checked_add(1)?, self.off_size)?.checked_sub(1)?;
         if end < start {
             return None;
         }
@@ -127,7 +129,8 @@ impl<'a> CffIndex<'a> {
 
 fn read_offset(offsets: &[u8], idx: usize, off_size: usize) -> Option<usize> {
     let base = idx.checked_mul(off_size)?;
-    let slice = offsets.get(base..base + off_size)?;
+    let end = base.checked_add(off_size)?;
+    let slice = offsets.get(base..end)?;
     let mut val = 0usize;
     for &b in slice {
         val = (val << 8) | usize::from(b);
@@ -155,49 +158,69 @@ impl<'a> FdSelect<'a> {
             return Self::None;
         };
         match fmt {
-            0 => data
-                .get(offset + 1..offset + 1 + num_glyphs)
+            0 => offset
+                .checked_add(1)
+                .and_then(|start| start.checked_add(num_glyphs).map(|end| (start, end)))
+                .and_then(|(start, end)| data.get(start..end))
                 .map_or(Self::None, Self::Format0),
             3 => {
-                let Some(n_bytes) = data.get(offset + 1..offset + 3) else {
+                let Some((s1, s3)) = offset.checked_add(1).zip(offset.checked_add(3)) else {
+                    return Self::None;
+                };
+                let Some(n_bytes) = data.get(s1..s3) else {
                     return Self::None;
                 };
                 let n_ranges = usize::from(u16::from_be_bytes([n_bytes[0], n_bytes[1]]));
-                let mut pos = offset + 3;
+                let mut pos = s3;
                 let mut ranges = Vec::with_capacity(n_ranges.min(4096));
                 for _ in 0..n_ranges {
-                    let Some(entry) = data.get(pos..pos + 3) else {
+                    let Some(next_pos) = pos.checked_add(3) else {
+                        return Self::None;
+                    };
+                    let Some(entry) = data.get(pos..next_pos) else {
                         return Self::None;
                     };
                     let first = u16::from_be_bytes([entry[0], entry[1]]);
                     let fd = entry[2];
                     ranges.push((first, fd));
-                    pos += 3;
+                    pos = next_pos;
                 }
-                let Some(sent_bytes) = data.get(pos..pos + 2) else {
+                let Some(sent_end) = pos.checked_add(2) else {
+                    return Self::None;
+                };
+                let Some(sent_bytes) = data.get(pos..sent_end) else {
                     return Self::None;
                 };
                 let sentinel = u16::from_be_bytes([sent_bytes[0], sent_bytes[1]]);
                 Self::Format3 { ranges, sentinel }
             }
             4 => {
-                let Some(n_bytes) = data.get(offset + 1..offset + 5) else {
+                let Some((s1, s5)) = offset.checked_add(1).zip(offset.checked_add(5)) else {
+                    return Self::None;
+                };
+                let Some(n_bytes) = data.get(s1..s5) else {
                     return Self::None;
                 };
                 let n_ranges =
                     u32::from_be_bytes([n_bytes[0], n_bytes[1], n_bytes[2], n_bytes[3]]) as usize;
-                let mut pos = offset + 5;
+                let mut pos = s5;
                 let mut ranges = Vec::with_capacity(n_ranges.min(4096));
                 for _ in 0..n_ranges.min(MAX_GLYPH_COUNT) {
-                    let Some(entry) = data.get(pos..pos + 6) else {
+                    let Some(next_pos) = pos.checked_add(6) else {
+                        return Self::None;
+                    };
+                    let Some(entry) = data.get(pos..next_pos) else {
                         return Self::None;
                     };
                     let first = u32::from_be_bytes([entry[0], entry[1], entry[2], entry[3]]);
                     let fd = u16::from_be_bytes([entry[4], entry[5]]);
                     ranges.push((first, fd));
-                    pos += 6;
+                    pos = next_pos;
                 }
-                let Some(sent_bytes) = data.get(pos..pos + 4) else {
+                let Some(sent_end) = pos.checked_add(4) else {
+                    return Self::None;
+                };
+                let Some(sent_bytes) = data.get(pos..sent_end) else {
                     return Self::None;
                 };
                 let sentinel = u32::from_be_bytes([
@@ -333,10 +356,13 @@ impl<'a> PrivateDict<'a> {
 fn parse_vstore_region_counts(data: &[u8], offset: usize) -> Vec<usize> {
     // CFF2 VariationStore starts with a 2-byte length preceding the OpenType ItemVariationStore.
     let ivs_start = match offset.checked_add(2) {
-        Some(p) if p + 8 <= data.len() => p,
+        Some(p) if p.checked_add(8).is_some_and(|e| e <= data.len()) => p,
         _ => return Vec::new(),
     };
-    let Some(hdr) = data.get(ivs_start..ivs_start + 8) else {
+    let Some(hdr_end) = ivs_start.checked_add(8) else {
+        return Vec::new();
+    };
+    let Some(hdr) = data.get(ivs_start..hdr_end) else {
         return Vec::new();
     };
     let format = u16::from_be_bytes([hdr[0], hdr[1]]);
@@ -346,8 +372,13 @@ fn parse_vstore_region_counts(data: &[u8], offset: usize) -> Vec<usize> {
     let data_count = usize::from(u16::from_be_bytes([hdr[6], hdr[7]])).min(256);
     let mut counts = Vec::with_capacity(data_count);
     for idx in 0..data_count {
-        let off_pos = ivs_start + 8 + idx * 4;
-        let Some(off_bytes) = data.get(off_pos..off_pos + 4) else {
+        let Some(off_pos) = hdr_end.checked_add(idx.saturating_mul(4)) else {
+            break;
+        };
+        let Some(off_end) = off_pos.checked_add(4) else {
+            break;
+        };
+        let Some(off_bytes) = data.get(off_pos..off_end) else {
             break;
         };
         let rel =
@@ -360,8 +391,10 @@ fn parse_vstore_region_counts(data: &[u8], offset: usize) -> Vec<usize> {
             counts.push(0);
             continue;
         };
-        let region_count = data
-            .get(sub_off + 4..sub_off + 6)
+        let region_count = sub_off
+            .checked_add(4)
+            .zip(sub_off.checked_add(6))
+            .and_then(|(s, e)| data.get(s..e))
             .map_or(0, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
         counts.push(region_count);
     }
@@ -712,23 +745,31 @@ fn parse_cid_charset(
     let Some(&fmt) = data.get(offset) else {
         return;
     };
-    let mut pos = offset + 1;
+    let Some(mut pos) = offset.checked_add(1) else {
+        return;
+    };
     let mut gid = 1usize;
     match fmt {
         0 => {
             while gid < num_glyphs {
-                let Some(b) = data.get(pos..pos + 2) else {
+                let Some(next_pos) = pos.checked_add(2) else {
+                    break;
+                };
+                let Some(b) = data.get(pos..next_pos) else {
                     break;
                 };
                 let cid = u16::from_be_bytes([b[0], b[1]]);
                 out.insert(cid, gid);
                 gid += 1;
-                pos += 2;
+                pos = next_pos;
             }
         }
         1 => {
             while gid < num_glyphs {
-                let Some(b) = data.get(pos..pos + 3) else {
+                let Some(next_pos) = pos.checked_add(3) else {
+                    break;
+                };
+                let Some(b) = data.get(pos..next_pos) else {
                     break;
                 };
                 let first = u16::from_be_bytes([b[0], b[1]]);
@@ -742,12 +783,15 @@ fn parse_cid_charset(
                     }
                     gid += 1;
                 }
-                pos += 3;
+                pos = next_pos;
             }
         }
         2 => {
             while gid < num_glyphs {
-                let Some(b) = data.get(pos..pos + 4) else {
+                let Some(next_pos) = pos.checked_add(4) else {
+                    break;
+                };
+                let Some(b) = data.get(pos..next_pos) else {
                     break;
                 };
                 let first = u16::from_be_bytes([b[0], b[1]]);
@@ -761,7 +805,7 @@ fn parse_cid_charset(
                     }
                     gid += 1;
                 }
-                pos += 4;
+                pos = next_pos;
             }
         }
         _ => {}
@@ -1026,17 +1070,17 @@ impl<'a> Type2Vm<'a> {
                 // Stem hints
                 1 | 3 | 18 | 23 => {
                     self.take_width_if_odd();
-                    self.stems += self.stack.len() / 2;
+                    self.stems = self.stems.saturating_add(self.stack.len() / 2);
                     self.stack.clear();
                     i += 1;
                 }
                 // hintmask / cntrmask
                 19 | 20 => {
                     self.take_width_if_odd();
-                    self.stems += self.stack.len() / 2;
+                    self.stems = self.stems.saturating_add(self.stack.len() / 2);
                     self.stack.clear();
                     let mask_bytes = self.stems.div_ceil(8);
-                    i += 1 + mask_bytes;
+                    i = i.saturating_add(1).saturating_add(mask_bytes);
                 }
                 // vmoveto
                 4 => {
@@ -1094,13 +1138,13 @@ impl<'a> Type2Vm<'a> {
                 // callsubr
                 10 => {
                     i += 1;
-                    if let Some(raw) = self.stack.pop() {
-                        let idx = (raw as i32) + subr_bias(self.local_subrs.count);
-                        if idx >= 0
-                            && let Some(sub) = self.local_subrs.get(idx as usize)
-                        {
-                            self.exec(sub, depth + 1);
-                        }
+                    if let Some(raw) = self.stack.pop()
+                        && let Some(idx) =
+                            (raw as i32).checked_add(subr_bias(self.local_subrs.count))
+                        && let Ok(u_idx) = usize::try_from(idx)
+                        && let Some(sub) = self.local_subrs.get(u_idx)
+                    {
+                        self.exec(sub, depth + 1);
                     }
                 }
                 // return
@@ -1253,13 +1297,13 @@ impl<'a> Type2Vm<'a> {
                 // callgsubr
                 29 => {
                     i += 1;
-                    if let Some(raw) = self.stack.pop() {
-                        let idx = (raw as i32) + subr_bias(self.global_subrs.count);
-                        if idx >= 0
-                            && let Some(sub) = self.global_subrs.get(idx as usize)
-                        {
-                            self.exec(sub, depth + 1);
-                        }
+                    if let Some(raw) = self.stack.pop()
+                        && let Some(idx) =
+                            (raw as i32).checked_add(subr_bias(self.global_subrs.count))
+                        && let Ok(u_idx) = usize::try_from(idx)
+                        && let Some(sub) = self.global_subrs.get(u_idx)
+                    {
+                        self.exec(sub, depth + 1);
                     }
                 }
                 // vhcurveto

@@ -14,10 +14,20 @@ pub(crate) struct CcittParams {
     pub black_is_1: bool,
 }
 
+const MAX_CCITT_DIM: usize = 8192;
+const MAX_CCITT_PIXELS: usize = 16_000_000;
+
 /// Decode a CCITT fax stream into packed 1-bit-per-pixel PNG-ready grayscale rows
 /// (`bit 1 = white`, `bit 0 = black`, MSB first, row-aligned to whole bytes).
 pub(crate) fn decode_ccitt_to_1bit(input: &[u8], params: CcittParams) -> Option<Vec<u8>> {
-    if params.columns == 0 || params.columns > 16_384 || params.rows == 0 || params.rows > 16_384 {
+    if params.columns == 0
+        || params.columns > MAX_CCITT_DIM
+        || params.rows == 0
+        || params.rows > MAX_CCITT_DIM
+    {
+        return None;
+    }
+    if params.columns.checked_mul(params.rows)? > MAX_CCITT_PIXELS {
         return None;
     }
     let cols = params.columns;
@@ -47,13 +57,11 @@ pub(crate) fn decode_ccitt_to_1bit(input: &[u8], params: CcittParams) -> Option<
                     &mut out[y * row_bytes..(y + 1) * row_bytes],
                     params.black_is_1,
                 );
+                let blank = vec![0u8; cols];
+                let mut blank_packed = vec![0u8; row_bytes];
+                pack_line(&blank, &mut blank_packed, params.black_is_1);
                 for rem_y in (y + 1)..rows {
-                    let blank = vec![0u8; cols];
-                    pack_line(
-                        &blank,
-                        &mut out[rem_y * row_bytes..(rem_y + 1) * row_bytes],
-                        params.black_is_1,
-                    );
+                    out[rem_y * row_bytes..(rem_y + 1) * row_bytes].copy_from_slice(&blank_packed);
                 }
                 return Some(out);
             }
@@ -531,3 +539,57 @@ const BLACK_CODES: &[(u16, u8, u16)] = &[
     (0b000000011110, 12, 2496),
     (0b000000011111, 12, 2560),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ccitt_rejects_oversized_dimensions_and_pixel_bombs() {
+        assert!(
+            decode_ccitt_to_1bit(
+                &[0x00, 0x01],
+                CcittParams {
+                    k: -1,
+                    columns: 8193,
+                    rows: 10,
+                    encoded_byte_align: false,
+                    black_is_1: false,
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            decode_ccitt_to_1bit(
+                &[0x00, 0x01],
+                CcittParams {
+                    k: -1,
+                    columns: 5000,
+                    rows: 5000, // 25M > 16M pixel cap
+                    encoded_byte_align: false,
+                    black_is_1: false,
+                }
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn ccitt_early_eofb_fills_remaining_rows_fast_with_hoisted_blank_row() {
+        // 8 columns, 1000 rows: first line V(0) (bit 1 -> all white), then EOFB (zeros)
+        let data = [0b1000_0000u8, 0x00, 0x00, 0x00, 0x00];
+        let out = decode_ccitt_to_1bit(
+            &data,
+            CcittParams {
+                k: -1,
+                columns: 8,
+                rows: 1000,
+                encoded_byte_align: false,
+                black_is_1: false,
+            },
+        )
+        .expect("decode with early EOFB");
+        assert_eq!(out.len(), 1000);
+        assert!(out.iter().all(|&b| b == 0xFF));
+    }
+}

@@ -75,8 +75,30 @@ USAGE:
     );
 }
 
+const MAX_CLI_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))
+    use std::io::Read as _;
+
+    let file = fs::File::open(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_CLI_FILE_BYTES as u64
+    {
+        return Err(format!(
+            "file '{path}' ({} bytes) exceeds maximum CLI input limit ({MAX_CLI_FILE_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_CLI_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read '{path}': {e}"))?;
+    if buf.len() > MAX_CLI_FILE_BYTES {
+        return Err(format!(
+            "file '{path}' exceeds maximum CLI input limit ({MAX_CLI_FILE_BYTES} bytes)"
+        ));
+    }
+    Ok(buf)
 }
 
 fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {

@@ -7,6 +7,8 @@
 //! mode external `/URI` actions and `/EmbeddedFiles`), re-serializes the PDF via `lopdf`,
 //! and emits a cryptographically bound [`PdfDisarmReport`] with before/after SHA-256 hashes.
 
+use std::collections::BTreeMap;
+
 use lopdf::{Document, LoadOptions, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use sorane_trust::sha256_hex;
@@ -14,11 +16,15 @@ use sorane_trust::sha256_hex;
 use crate::{
     audit::{PdfSecurityAuditReport, audit_pdf_security, is_pdf_bytes},
     error::PdfError,
+    util::decode_pdf_text_string,
 };
 
 const MAX_PDF_DISARM_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PDF_OBJECTS: usize = 65_536;
+const MAX_DISARM_DEPTH: usize = 16;
+const MAX_DISARM_CONTAINERS_PER_OBJ: usize = 256;
+const MAX_DISARM_ARRAY_SCAN: usize = 4096;
 
 /// Policy options controlling PDF Content Disarm and Reconstruction.
 #[non_exhaustive]
@@ -144,26 +150,56 @@ pub fn disarm_pdf(bytes: &[u8], options: &PdfDisarmOptions) -> Result<DisarmedPd
         ));
     }
 
+    if doc.objects.len() > MAX_PDF_OBJECTS {
+        return Err(PdfError::SizeLimit(format!(
+            "PDF object count ({}) exceeds CDR limit ({MAX_PDF_OBJECTS})",
+            doc.objects.len()
+        )));
+    }
+
+    let indirect_names: BTreeMap<ObjectId, Vec<u8>> = doc
+        .objects
+        .iter()
+        .filter_map(|(&id, obj)| obj.as_name().ok().map(|n| (id, n.to_vec())))
+        .collect();
+    let indirect_strings: BTreeMap<ObjectId, String> = doc
+        .objects
+        .iter()
+        .filter_map(|(&id, obj)| {
+            decode_pdf_text_string(obj)
+                .or_else(|| {
+                    obj.as_str()
+                        .ok()
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                })
+                .map(|s| (id, s))
+        })
+        .collect();
+
     let strict = options.strict;
     let mut actions: Vec<PdfDisarmAction> = Vec::new();
     let mut stripped_count: usize = 0;
     let mut signature_present = false;
 
-    let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().take(MAX_PDF_OBJECTS).collect();
+    let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
     for id in obj_ids {
         let Some(obj) = doc.objects.get_mut(&id) else {
             continue;
         };
         let loc = format!("obj {} {} R", id.0, id.1);
+        let mut containers_seen = 0usize;
         disarm_object_mut(
             obj,
             &loc,
             strict,
             0,
+            &mut containers_seen,
+            &indirect_names,
+            &indirect_strings,
             &mut actions,
             &mut stripped_count,
             &mut signature_present,
-        );
+        )?;
     }
 
     let mut out_bytes = Vec::with_capacity(bytes.len());
@@ -205,43 +241,102 @@ pub fn disarm_pdf(bytes: &[u8], options: &PdfDisarmOptions) -> Result<DisarmedPd
     })
 }
 
+fn resolve_name<'a>(
+    obj: &'a Object,
+    indirect_names: &'a BTreeMap<ObjectId, Vec<u8>>,
+) -> Option<&'a [u8]> {
+    match obj {
+        Object::Name(n) => Some(n.as_slice()),
+        Object::Reference(id) => indirect_names.get(id).map(Vec::as_slice),
+        _ => None,
+    }
+}
+
+fn resolve_text(obj: &Object, indirect_strings: &BTreeMap<ObjectId, String>) -> Option<String> {
+    match obj {
+        Object::Reference(id) => indirect_strings.get(id).cloned(),
+        other => decode_pdf_text_string(other).or_else(|| {
+            other
+                .as_str()
+                .ok()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn disarm_object_mut(
     obj: &mut Object,
     loc: &str,
     strict: bool,
     depth: usize,
+    containers_seen: &mut usize,
+    indirect_names: &BTreeMap<ObjectId, Vec<u8>>,
+    indirect_strings: &BTreeMap<ObjectId, String>,
     actions: &mut Vec<PdfDisarmAction>,
     stripped_count: &mut usize,
     signature_present: &mut bool,
-) {
-    if depth > 16 {
-        return;
+) -> Result<(), PdfError> {
+    let is_container = matches!(
+        obj,
+        Object::Dictionary(_) | Object::Stream(_) | Object::Array(_)
+    );
+    if !is_container {
+        return Ok(());
     }
+    if depth > MAX_DISARM_DEPTH {
+        return Err(PdfError::SizeLimit(format!(
+            "PDF nesting depth at {loc} exceeds CDR limit ({MAX_DISARM_DEPTH})"
+        )));
+    }
+    *containers_seen += 1;
+    if *containers_seen > MAX_DISARM_CONTAINERS_PER_OBJ {
+        return Err(PdfError::SizeLimit(format!(
+            "PDF nested container count at {loc} exceeds CDR limit ({MAX_DISARM_CONTAINERS_PER_OBJ})"
+        )));
+    }
+
     let dict = match obj {
         Object::Dictionary(d) => d,
         Object::Stream(s) => &mut s.dict,
         Object::Array(arr) => {
-            for item in arr.iter_mut().take(256) {
+            if arr.len() > MAX_DISARM_ARRAY_SCAN
+                && arr[MAX_DISARM_ARRAY_SCAN..].iter().any(|item| {
+                    matches!(
+                        item,
+                        Object::Dictionary(_) | Object::Stream(_) | Object::Array(_)
+                    )
+                })
+            {
+                return Err(PdfError::SizeLimit(format!(
+                    "PDF array at {loc} exceeds CDR scan limit ({MAX_DISARM_ARRAY_SCAN})"
+                )));
+            }
+            for item in arr.iter_mut().take(MAX_DISARM_ARRAY_SCAN) {
                 disarm_object_mut(
                     item,
                     loc,
                     strict,
                     depth + 1,
+                    containers_seen,
+                    indirect_names,
+                    indirect_strings,
                     actions,
                     stripped_count,
                     signature_present,
-                );
+                )?;
             }
-            return;
+            return Ok(());
         }
-        _ => return,
+        _ => return Ok(()),
     };
 
     if dict.has(b"ByteRange")
         || dict
             .get(b"FT")
-            .and_then(Object::as_name)
-            .is_ok_and(|n| n == b"Sig")
+            .ok()
+            .and_then(|o| resolve_name(o, indirect_names))
+            == Some(b"Sig")
     {
         *signature_present = true;
     }
@@ -291,8 +386,8 @@ fn disarm_object_mut(
 
     let dangerous_subtype = dict
         .get(b"S")
-        .and_then(Object::as_name)
         .ok()
+        .and_then(|o| resolve_name(o, indirect_names))
         .filter(|&name| {
             matches!(
                 name,
@@ -330,17 +425,25 @@ fn disarm_object_mut(
         });
     }
 
-    let strip_uri = dict
-        .get(b"URI")
-        .and_then(Object::as_str)
-        .ok()
-        .is_some_and(|raw| {
-            let lower = String::from_utf8_lossy(raw).trim().to_ascii_lowercase();
-            strict
-                || lower.starts_with("javascript:")
-                || lower.starts_with("file:")
-                || lower.starts_with("\\\\")
-        });
+    let strip_uri = dict.get(b"URI").ok().is_some_and(|uri_obj| {
+        if strict {
+            return true;
+        }
+        resolve_text(uri_obj, indirect_strings).is_some_and(|decoded| {
+            let normalized: String = decoded
+                .trim()
+                .chars()
+                .filter(|c| !c.is_ascii_control())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            normalized.starts_with("javascript:")
+                || normalized.starts_with("file:")
+                || normalized.starts_with("data:")
+                || normalized.starts_with("vbscript:")
+                || normalized.starts_with("\\\\")
+                || normalized.starts_with("//")
+        })
+    });
     if strip_uri && dict.remove(b"URI").is_some() {
         *stripped_count += 1;
         actions.push(PdfDisarmAction {
@@ -355,6 +458,7 @@ fn disarm_object_mut(
         for &(key, detail) in &[
             (b"EmbeddedFiles".as_slice(), "Stripped /EmbeddedFiles tree"),
             (b"EF".as_slice(), "Stripped /EF embedded file stream link"),
+            (b"AF".as_slice(), "Stripped /AF associated files array"),
         ] {
             if dict.remove(key).is_some() {
                 *stripped_count += 1;
@@ -366,6 +470,24 @@ fn disarm_object_mut(
                 });
             }
         }
+        if dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|o| resolve_name(o, indirect_names))
+            == Some(b"FileAttachment")
+        {
+            dict.remove(b"Subtype");
+            dict.remove(b"FS");
+            dict.remove(b"EF");
+            dict.remove(b"AP");
+            *stripped_count += 1;
+            actions.push(PdfDisarmAction {
+                kind: PdfDisarmActionKind::Stripped,
+                rule_id: "CDR-PDF-EMBEDDED".into(),
+                location: Some(loc.to_owned()),
+                detail: "Neutralized /FileAttachment annotation".into(),
+            });
+        }
     }
 
     for (_, val) in dict.iter_mut() {
@@ -374,9 +496,13 @@ fn disarm_object_mut(
             loc,
             strict,
             depth + 1,
+            containers_seen,
+            indirect_names,
+            indirect_strings,
             actions,
             stripped_count,
             signature_present,
-        );
+        )?;
     }
+    Ok(())
 }

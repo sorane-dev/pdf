@@ -208,6 +208,8 @@ pub fn embed_pdf_a3_hybrid(
         }
 
         for att in attachments {
+            let filename = att.filename.trim();
+            let mime_type = att.mime_type.trim();
             let ef_stream_id = alloc_id();
             let filespec_id = alloc_id();
 
@@ -226,7 +228,7 @@ pub fn embed_pdf_a3_hybrid(
 
             let ef_dict = Dictionary::from_iter([
                 ("Type", Object::Name(b"EmbeddedFile".to_vec())),
-                ("Subtype", Object::Name(att.mime_type.as_bytes().to_vec())),
+                ("Subtype", Object::Name(mime_type.as_bytes().to_vec())),
                 ("Filter", Object::Name(b"FlateDecode".to_vec())),
                 ("Params", Object::Dictionary(params)),
                 ("Length", Object::Integer(compressed.len() as i64)),
@@ -238,8 +240,8 @@ pub fn embed_pdf_a3_hybrid(
 
             let mut fs_dict = Dictionary::from_iter([
                 ("Type", Object::Name(b"Filespec".to_vec())),
-                ("F", Object::string_literal(att.filename.clone())),
-                ("UF", Object::string_literal(att.filename.clone())),
+                ("F", Object::string_literal(filename)),
+                ("UF", Object::string_literal(filename)),
                 (
                     "AFRelationship",
                     Object::Name(att.relationship.as_pdf_name().to_vec()),
@@ -258,7 +260,7 @@ pub fn embed_pdf_a3_hybrid(
             new_objects.push((filespec_id, Object::Dictionary(fs_dict)));
 
             let fs_ref = Object::Reference(filespec_id);
-            name_map.insert(att.filename.clone(), fs_ref.clone());
+            name_map.insert(filename.to_owned(), fs_ref.clone());
             af_array.push(fs_ref);
         }
 
@@ -301,16 +303,19 @@ pub fn embed_pdf_a3_hybrid(
 fn validate_attachment(att: &PdfAttachmentSpec) -> Result<(), PdfError> {
     let trimmed = att.filename.trim();
     if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
         || trimmed.contains('/')
         || trimmed.contains('\\')
-        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
     {
         return Err(PdfError::InvalidPdf(format!(
             "invalid attachment filename '{}'",
             att.filename
         )));
     }
-    if att.mime_type.trim().is_empty() || !att.mime_type.contains('/') {
+    let mime = att.mime_type.trim();
+    if mime.is_empty() || !mime.contains('/') || mime.chars().any(char::is_control) {
         return Err(PdfError::InvalidPdf(format!(
             "invalid attachment MIME type '{}'",
             att.mime_type
