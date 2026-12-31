@@ -5,6 +5,24 @@ All notable changes to `sorane-pdf` (and `@sorane/pdf`) are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-31
+
+### Security & Fixed
+- **Decompression, Font & Image Bomb Hardening (PR #6, #8)**:
+  - Replaced unbounded `stream.decompressed_content()` in PAdES `/DSS` extraction with `decompressed_content_with_limit(max_len)` and pre-clone uncompressed bounds checks.
+  - Bounded Type 1 `callothersubr` argument allocation and `seac` recursion/step/path budgets.
+  - Enforced `MAX_RASTER_PIXELS = 16_000_000` and `<= 8192` CCITT dimensions, hoisted blank row allocations, and downsampled large 1-bit masks/rasters prior to RGBA/PNG expansion.
+  - Bounded `PageRenderer` `self.defs`, embedded font decompression, and per-page stream decompression with caching.
+- **PDF Shadow Attack & Audit/CDR Hardening (PR #6, #8)**:
+  - Replaced substring heuristics with structural `lopdf` object diffing (`classify_post_signature_update`) covering `/ObjStm` objects and failing closed to `ContentModified`.
+  - Fixed inverted `options.max_bytes` clamp, fail-closed object/depth limits, indirect `/S` & UTF-16BE `/URI` handling, `data:`/`vbscript:`/`//` URI blocking, strict `/AF`/`/FileAttachment` stripping, and external stream `/F` detection (`PdfFindingCode::PdfExternalStream`) & CDR stripping.
+  - Fixed release-mode panics (`i64::MIN / -1`, inverted `/Lab` `/Range`, non-ASCII `format_pdf_date`), XMP `O(N^2)` entity scanning, MCID text amplification, unchecked font/xref arithmetic, attachment filename validation, and unbounded CLI file reads.
+- **Dependency Update**: Upgraded `sorane-trust` to `0.2.2`.
+
+### Added
+- Added `sanitize_attachment_filename` and `PdfEmbeddedFile::safe_filename()`.
+- Added `deny.toml`, CI `security-gates` (`actionlint`, `cargo-deny`, `cargo-audit`), CodeQL, Dependabot, and standalone `fuzz/` targets.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
