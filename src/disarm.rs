@@ -3,9 +3,10 @@
 //! Pure-Rust Content Disarm and Reconstruction (CDR) for untrusted PDF documents.
 //!
 //! Strips active PDF attack vectors (`/JavaScript`, `/JS`, `/OpenAction`, `/AA`, `/Launch`,
-//! `/RichMedia`, `/XFA`, `/SubmitForm`, `/ImportData`, `/GoToR`, `/GoToE`, and in `Strict`
-//! mode external `/URI` actions and `/EmbeddedFiles`), re-serializes the PDF via `lopdf`,
-//! and emits a cryptographically bound [`PdfDisarmReport`] with before/after SHA-256 hashes.
+//! `/RichMedia`, `/XFA`, `/SubmitForm`, `/ImportData`, `/GoToR`, `/GoToE`, external stream
+//! `/F` / `/FFilter` / `/FDecodeParms`, and in `Strict` mode external `/URI` actions and
+//! `/EmbeddedFiles`), re-serializes the PDF via `lopdf`, and emits a cryptographically bound
+//! [`PdfDisarmReport`] with before/after SHA-256 hashes.
 
 use std::collections::BTreeMap;
 
@@ -296,9 +297,9 @@ fn disarm_object_mut(
         )));
     }
 
-    let dict = match obj {
-        Object::Dictionary(d) => d,
-        Object::Stream(s) => &mut s.dict,
+    let (dict, is_stream) = match obj {
+        Object::Dictionary(d) => (d, false),
+        Object::Stream(s) => (&mut s.dict, true),
         Object::Array(arr) => {
             if arr.len() > MAX_DISARM_ARRAY_SCAN
                 && arr[MAX_DISARM_ARRAY_SCAN..].iter().any(|item| {
@@ -330,6 +331,30 @@ fn disarm_object_mut(
         }
         _ => return Ok(()),
     };
+
+    if is_stream {
+        for &(key, detail) in &[
+            (b"F".as_slice(), "Stripped external stream /F reference"),
+            (
+                b"FFilter".as_slice(),
+                "Stripped external stream /FFilter entry",
+            ),
+            (
+                b"FDecodeParms".as_slice(),
+                "Stripped external stream /FDecodeParms entry",
+            ),
+        ] {
+            if dict.remove(key).is_some() {
+                *stripped_count += 1;
+                actions.push(PdfDisarmAction {
+                    kind: PdfDisarmActionKind::Stripped,
+                    rule_id: "CDR-PDF-EXT-STREAM".into(),
+                    location: Some(loc.to_owned()),
+                    detail: detail.into(),
+                });
+            }
+        }
+    }
 
     if dict.has(b"ByteRange")
         || dict

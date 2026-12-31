@@ -10,7 +10,7 @@ repository = "https://github.com/sorane-dev/pdf"
 readme = "README.md"
 keywords = ["pdf", "svg", "pades", "cdr", "wasm"]
 categories = ["parser-implementations", "rendering", "wasm"]
-exclude = [".github/", "wasm/", "scripts/"]
+exclude = [".github/", "wasm/", "scripts/", "fuzz/", "deny.toml"]
 
 [package.metadata.docs.rs]
 all-features = true

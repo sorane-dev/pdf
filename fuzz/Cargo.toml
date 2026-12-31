@@ -1,0 +1,43 @@
+[package]
+name = "sorane-pdf-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+sorane-pdf = { path = "..", features = ["pades"] }
+sorane-trust = { version = "0.2.0", default-features = false, features = ["verification"] }
+
+[[bin]]
+name = "fuzz_inspect"
+path = "fuzz_targets/fuzz_inspect.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_audit"
+path = "fuzz_targets/fuzz_audit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_render"
+path = "fuzz_targets/fuzz_render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pades"
+path = "fuzz_targets/fuzz_pades.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -55,7 +55,7 @@ pub use inspect::{
     PdfEmbeddedFile, PdfInspection, PdfOutlineItem, PdfStructureNode,
     inspect_and_render_first_page, inspect_pdf, inspect_pdf_with_password, render_pdf_page_svg,
     render_pdf_page_svg_with_password, render_pdf_pages_html, render_pdf_pages_svg,
-    render_pdf_pages_svg_with_password,
+    render_pdf_pages_svg_with_password, sanitize_attachment_filename,
 };
 #[cfg(feature = "pades")]
 pub use pades::{
