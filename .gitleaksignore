@@ -1,0 +1,5 @@
+# Reviewed false positives in reachable Git history (CODE-CI-02).
+# Never add path-wide ignores; list exact commit:file:rule:line fingerprints only.
+
+# Synthetic PDF parser regression fixture string in tests/real_world_edge_cases.rs; not a real credential.
+c84b22a8fdf97ea43fd42d9516a66b38d9eae865:tests/real_world_edge_cases.rs:generic-api-key:122

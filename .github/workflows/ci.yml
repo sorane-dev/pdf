@@ -115,6 +115,10 @@ jobs:
           cargo build --locked --release --features cli --bin sorane-pdf
           scripts/check-binary-paths.sh target/release/sorane-pdf
 
+  security-triad:
+    uses: sorane-dev/sorane/.github/workflows/reusable-security-triad.yml@e22c6a30dc8d033019f79d2e0da8242a26c468f4
+
+
   security-gates:
     name: Security gates (actionlint, cargo-deny, cargo-audit)
     runs-on: ubuntu-latest
