@@ -10,6 +10,8 @@ export interface InitPdfOptions {
   wasmBytes?: BufferSource;
   wasmModule?: WebAssembly.Module;
   wasmIntegrity?: string;
+  manifestUrl?: string | URL;
+  allowUnverified?: boolean;
 }
 
 export function computeBytesSha384Sri(input: ByteInput): Promise<string>;
