@@ -29,6 +29,8 @@ cp "$repo/wasm/loader.mjs" \
   "$repo/wasm/README.md" \
   "$repo/LICENSE-APACHE" "$repo/LICENSE-MIT" "$scratch/"
 
+node "$repo/wasm/emit-manifest.mjs" "$scratch"
+
 version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$repo/Cargo.toml" | head -n 1)
 cat > "$scratch/package.json" <<EOF
 {
@@ -58,6 +60,8 @@ cat > "$scratch/package.json" <<EOF
   "files": [
     "loader.mjs",
     "loader.d.mts",
+    "manifest.json",
+    "SHA256SUMS.txt",
     "README.md",
     "LICENSE-APACHE",
     "LICENSE-MIT",
@@ -73,6 +77,7 @@ cat > "$scratch/package.json" <<EOF
       "types": "./loader.d.mts",
       "import": "./loader.mjs"
     },
+    "./manifest.json": "./manifest.json",
     "./full/*": "./full/*",
     "./compact/*": "./compact/*"
   }

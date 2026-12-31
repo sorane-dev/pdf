@@ -44,6 +44,10 @@ await assert.rejects(
   () => pdfMod.initPdf({ variant, wasmBytes, wasmIntegrity: `sha384-${"A".repeat(64)}` }),
   /SHA-384 integrity mismatch/,
 );
+await assert.rejects(
+  () => pdfMod.initPdf({ variant, wasmBytes }),
+  /Missing required SHA-384 wasmIntegrity/,
+);
 const opts = { variant, wasmIntegrity: wasmSha384 };
 
 // Build a minimal valid single-page PDF with an Axial Shading (ShadingType 2)

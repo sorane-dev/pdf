@@ -1,0 +1,42 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "library",
+      "name": "sorane-pdf",
+      "version": "0.2.0",
+      "description": "Clean-room pure-Rust PDF inspection, rendering, CDR, and PAdES verification/signing stack."
+    }
+  },
+  "components": [
+    {
+      "bom-ref": "pdf-crypto-sha256",
+      "type": "cryptographic-asset",
+      "name": "SHA-256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "hash", "parameterSetIdentifier": "SHA-256", "cryptoFunctions": ["digest"], "nistQuantumSecurityLevel": 2 }
+      },
+      "evidence": {
+        "occurrences": [
+          { "location": "src/pades.rs" },
+          { "location": "src/wasm.rs" },
+          { "location": "src/wasm_bridge.rs" }
+        ]
+      }
+    },
+    {
+      "bom-ref": "pdf-crypto-rsa-pades",
+      "type": "cryptographic-asset",
+      "name": "RS256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "signature", "parameterSetIdentifier": "RS256", "cryptoFunctions": ["verify"], "nistQuantumSecurityLevel": 0 }
+      },
+      "properties": [{ "name": "ca:target-migration-date", "value": "2035-12-31" }],
+      "evidence": { "occurrences": [{ "location": "src/pades.rs" }] }
+    }
+  ]
+}
