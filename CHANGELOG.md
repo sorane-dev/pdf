@@ -5,6 +5,11 @@ All notable changes to `sorane-pdf` (and `@sorane/pdf`) are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-31
+
+### Fixed
+- **PAdES-LT Interoperability in Shadow Attack Detector**: Allowed standard ETSI EN 319 142-1 `/Catalog /Extensions` (`BaseVersion` / `ExtensionLevel` developer extension declarations) and `/ModDate`-only updates on the existing trailer `/Info` dictionary in `classify_post_signature_update`, fixing false positives on real-world FreePDF / Adobe / iText PAdES-LT incremental updates while keeping all non-LTV modifications fail-closed (`ContentModified`).
+
 ## [0.2.1] - 2026-12-31
 
 ### Security & Fixed
