@@ -143,7 +143,7 @@ jobs:
           tool_dir="$RUNNER_TEMP/cargo-deny"
           mkdir -p "$tool_dir"
           curl -fsSL -o "$tool_dir/cargo-deny.tar.gz" \
-            "https://github.com/EmbarkStudios/cargo-deny/releases/download/v0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
           echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $tool_dir/cargo-deny.tar.gz" | sha256sum -c -
           tar -xzf "$tool_dir/cargo-deny.tar.gz" -C "$tool_dir"
           deny_bin="$(find "$tool_dir" -type f -name cargo-deny -print -quit)"
