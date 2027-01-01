@@ -45,7 +45,6 @@ const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_IMAGE_DIM_BEFORE_DOWNSAMPLE: u32 = 1600;
 const MAX_ANNOTS_PER_PAGE: usize = 512;
 
-
 mod annotations;
 mod fonts;
 mod images;
@@ -53,9 +52,9 @@ mod state;
 mod stream;
 
 pub(crate) use annotations::page_geometry;
-pub(crate) use images::render_single_page;
 use annotations::*;
 use fonts::*;
+pub(crate) use images::render_single_page;
 use images::*;
 use state::*;
 use stream::*;

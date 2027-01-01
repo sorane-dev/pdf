@@ -578,7 +578,10 @@ pub(super) fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> Font
     }
 }
 
-pub(super) fn parse_font_encoding_differences(doc: &Document, font_dict: &Dictionary) -> BTreeMap<u8, String> {
+pub(super) fn parse_font_encoding_differences(
+    doc: &Document,
+    font_dict: &Dictionary,
+) -> BTreeMap<u8, String> {
     let mut map = BTreeMap::new();
     let Ok(enc_dict) = font_dict
         .get_deref(b"Encoding", doc)
@@ -612,7 +615,10 @@ pub(super) fn parse_font_encoding_differences(doc: &Document, font_dict: &Dictio
     map
 }
 
-pub(super) fn resolve_font_descriptor_stream(doc: &Document, font_dict: &Dictionary) -> Option<ObjectId> {
+pub(super) fn resolve_font_descriptor_stream(
+    doc: &Document,
+    font_dict: &Dictionary,
+) -> Option<ObjectId> {
     let fd = font_dict
         .get_deref(b"FontDescriptor", doc)
         .and_then(Object::as_dict)
@@ -689,7 +695,11 @@ pub(super) fn parse_cid_widths(doc: &Document, arr: &[Object], out: &mut BTreeMa
     }
 }
 
-pub(super) fn parse_cid_widths_v(doc: &Document, arr: &[Object], out: &mut BTreeMap<u16, (f64, f64, f64)>) {
+pub(super) fn parse_cid_widths_v(
+    doc: &Document,
+    arr: &[Object],
+    out: &mut BTreeMap<u16, (f64, f64, f64)>,
+) {
     let mut i = 0usize;
     while i + 1 < arr.len() && out.len() < 16_384 {
         let Some(first) = obj_f64(&arr[i]).map(|v| v as i64) else {
@@ -785,7 +795,12 @@ pub(super) fn strip_control_chars(s: &str) -> String {
         .collect()
 }
 
-pub(super) fn estimate_text_advance(text: &str, font_size: f64, h_scale: f64, char_spacing: f64) -> f64 {
+pub(super) fn estimate_text_advance(
+    text: &str,
+    font_size: f64,
+    h_scale: f64,
+    char_spacing: f64,
+) -> f64 {
     let mut adv = 0.0;
     for ch in text.chars() {
         let em = if ch.is_ascii() { 0.54 } else { 1.0 };

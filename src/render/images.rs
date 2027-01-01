@@ -893,7 +893,10 @@ pub(super) enum ImageRender {
 
 /// Unwrap any filters that precede a terminal filter (such as `DCTDecode` or `CCITTFaxDecode`),
 /// e.g. `[/ASCII85Decode /DCTDecode]` or `[/FlateDecode /CCITTFaxDecode]`.
-pub(super) fn decode_stream_before_terminal_filter(stream: &Stream, filters: &[&[u8]]) -> Option<Vec<u8>> {
+pub(super) fn decode_stream_before_terminal_filter(
+    stream: &Stream,
+    filters: &[&[u8]],
+) -> Option<Vec<u8>> {
     if filters.len() <= 1 {
         return Some(stream.content.clone());
     }
@@ -1110,7 +1113,13 @@ pub(super) fn decode_grayscale_mask_samples(
 }
 
 /// Resample a 1-channel alpha buffer from `(src_w, src_h)` to `(dst_w, dst_h)` via nearest-neighbor.
-pub(super) fn resample_alpha(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(super) fn resample_alpha(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
     if src_w == dst_w && src_h == dst_h {
         return src.to_vec();
     }

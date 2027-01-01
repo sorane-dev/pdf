@@ -1369,7 +1369,13 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         }
     }
 
-    pub(super) fn paint_path(&mut self, do_fill: bool, do_stroke: bool, close: bool, fill_rule: &str) {
+    pub(super) fn paint_path(
+        &mut self,
+        do_fill: bool,
+        do_stroke: bool,
+        close: bool,
+        fill_rule: &str,
+    ) {
         if self.path_has_point && close {
             self.path.push_str("Z ");
         }
@@ -1798,7 +1804,12 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
         }
     }
 
-    pub(super) fn draw_embedded_text_run(&mut self, bytes: &[u8], font: &FontInfo<'a>, font_id: ObjectId) {
+    pub(super) fn draw_embedded_text_run(
+        &mut self,
+        bytes: &[u8],
+        font: &FontInfo<'a>,
+        font_id: ObjectId,
+    ) {
         let Some(embedded) = self.embedded_fonts.get(&font_id) else {
             return;
         };

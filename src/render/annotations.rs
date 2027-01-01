@@ -152,7 +152,11 @@ pub(super) fn is_standard_annot_subtype(sub: &[u8]) -> bool {
     )
 }
 
-pub(super) fn inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<(f64, f64, f64, f64)> {
+pub(super) fn inherited_box(
+    doc: &Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Option<(f64, f64, f64, f64)> {
     let mut current = Some(page_id);
     let mut hops = 0usize;
     while let Some(id) = current {
