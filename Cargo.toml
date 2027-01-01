@@ -48,9 +48,9 @@ sorane-trust = { version = "0.2.2", default-features = false }
 lopdf = { version = "0.48", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { version = "=0.3.108", optional = true }
+js-sys = { version = "=0.3.109", optional = true }
 lopdf = { version = "0.48", default-features = false, features = ["wasm_js"] }
-wasm-bindgen = { version = "=0.2.131", optional = true }
+wasm-bindgen = { version = "=0.2.132", optional = true }
 
 [dev-dependencies]
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
