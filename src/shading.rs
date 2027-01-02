@@ -14,12 +14,61 @@
 use lopdf::{Dictionary, Document, Object};
 
 use super::color::{PdfColorSpace, PdfFunction, resolve_color_space};
+use crate::util::obj_f64;
 
 const MAX_SHADING_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SHADING_DIM: u32 = 256;
 const MAX_TRIANGLES: usize = 16_384;
 const MAX_PATCHES: usize = 512;
 const PATCH_SUBDIV: usize = 8;
+const MAX_SHADING_STOPS: usize = 64;
+
+/// Sample normalized color stops `(u in [0, 1], sRGB)` along a 1D PDF shading function.
+pub(crate) fn sample_shading_stops(
+    func: &PdfFunction,
+    cs: &PdfColorSpace,
+    t0: f64,
+    t1: f64,
+) -> Option<Vec<(f64, [u8; 3])>> {
+    let mut u_points: Vec<f64> = Vec::new();
+    if func.is_linear_type2() {
+        u_points.push(0.0);
+        u_points.push(1.0);
+    } else {
+        let steps = 16usize;
+        for i in 0..=steps {
+            u_points.push(i as f64 / steps as f64);
+        }
+        func.collect_stitching_bounds(t0, t1, &mut u_points);
+    }
+
+    u_points.sort_by(|a, b| a.total_cmp(b));
+    let mut deduped: Vec<f64> = Vec::with_capacity(u_points.len());
+    for u in u_points {
+        let clamped = u.clamp(0.0, 1.0);
+        if deduped
+            .last()
+            .is_none_or(|&prev| (clamped - prev).abs() > 1e-4)
+        {
+            deduped.push(clamped);
+            if deduped.len() >= MAX_SHADING_STOPS {
+                break;
+            }
+        }
+    }
+    if deduped.last().is_none_or(|&v| v < 0.9999) {
+        deduped.push(1.0);
+    }
+
+    let mut stops = Vec::with_capacity(deduped.len());
+    for u in deduped {
+        let t = t0 + u * (t1 - t0);
+        let comps = func.eval(&[t])?;
+        let rgb = cs.to_rgb(&comps)?;
+        stops.push((u, rgb));
+    }
+    Some(stops)
+}
 
 /// Rasterized RGBA shading patch in SVG viewport coordinates.
 pub(crate) struct RasterShading {
@@ -841,14 +890,6 @@ fn invert_mat(m: [f64; 6]) -> Option<[f64; 6]> {
         (m[2] * m[5] - m[3] * m[4]) * inv_det,
         (m[1] * m[4] - m[0] * m[5]) * inv_det,
     ])
-}
-
-fn obj_f64(o: &Object) -> Option<f64> {
-    match o {
-        Object::Real(v) => Some(*v),
-        Object::Integer(v) => Some(*v as f64),
-        _ => None,
-    }
 }
 
 struct BitReader<'a> {

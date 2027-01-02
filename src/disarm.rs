@@ -10,14 +10,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use lopdf::{Document, LoadOptions, Object, ObjectId};
+use lopdf::{Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 use sorane_trust::sha256_hex;
 
 use crate::{
     audit::{PdfSecurityAuditReport, audit_pdf_security, is_pdf_bytes},
     error::PdfError,
-    util::{decode_pdf_text_string, detect_unsafe_xmp_construct},
+    util::{decode_pdf_text_string, detect_unsafe_xmp_construct, load_pdf_mem_bounded},
 };
 
 const MAX_PDF_DISARM_BYTES: usize = 32 * 1024 * 1024;
@@ -131,18 +131,7 @@ pub fn disarm_pdf(bytes: &[u8], options: &PdfDisarmOptions) -> Result<DisarmedPd
     let input_sha256 = sha256_hex(bytes);
     let input_audit = audit_pdf_security(bytes);
 
-    let load = |strict| {
-        Document::load_mem_with_options(
-            bytes,
-            LoadOptions {
-                strict,
-                max_decompressed_size: Some(MAX_PDF_STREAM_BYTES),
-                ..LoadOptions::default()
-            },
-        )
-    };
-    let mut doc = load(true)
-        .or_else(|_| load(false))
+    let mut doc = load_pdf_mem_bounded(bytes, None, MAX_PDF_STREAM_BYTES)
         .map_err(|e| PdfError::InvalidPdf(format!("failed to parse PDF for CDR: {e}")))?;
 
     if doc.is_encrypted() {

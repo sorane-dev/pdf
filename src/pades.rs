@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, StringFormat};
+use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -19,7 +19,10 @@ use sorane_trust::{
     timestamp::{TimestampEvidence, inspect_token, signer_paths},
 };
 
-use crate::PdfError;
+use crate::{
+    PdfError,
+    util::{is_pdf_whitespace, load_pdf_mem_bounded},
+};
 
 /// Maximum PDF input size for signature verification.
 pub const MAX_PDF_SIGNATURE_INPUT_BYTES: usize = 32 * 1024 * 1024;
@@ -224,18 +227,7 @@ fn load_pdf(bytes: &[u8]) -> Result<Document, String> {
     let xref_offset = footer_xref(bytes)
         .ok_or_else(|| "missing or malformed PDF startxref/%%EOF footer".to_owned())?;
 
-    let load = |strict| {
-        Document::load_mem_with_options(
-            bytes,
-            LoadOptions {
-                strict,
-                max_decompressed_size: Some(MAX_PDF_STREAM_BYTES),
-                ..LoadOptions::default()
-            },
-        )
-    };
-    let doc = load(true)
-        .or_else(|_| load(false))
+    let doc = load_pdf_mem_bounded(bytes, None, MAX_PDF_STREAM_BYTES)
         .map_err(|err| format!("could not parse PDF: {err}"))?;
 
     if doc.is_encrypted() {
@@ -257,7 +249,7 @@ fn footer_xref(bytes: &[u8]) -> Option<usize> {
     let after_eof = &tail[eof_pos + 5..];
     if after_eof
         .iter()
-        .any(|&b| !pdf_whitespace(b) && b != b'%' && b != b'\x00')
+        .any(|&b| !is_pdf_whitespace(b) && b != b'%' && b != b'\x00')
     {
         return None;
     }
@@ -271,10 +263,10 @@ fn footer_xref(bytes: &[u8]) -> Option<usize> {
     }
     let separator = before_eof_trimmed
         .iter()
-        .rposition(|&b| pdf_whitespace(b))?;
+        .rposition(|&b| is_pdf_whitespace(b))?;
     let (start, offset) = before_eof_trimmed.split_at(separator);
     let before_keyword = trim_pdf_whitespace_end(start).strip_suffix(b"startxref")?;
-    if !before_keyword.is_empty() && !before_keyword.last().is_some_and(|&b| pdf_whitespace(b)) {
+    if !before_keyword.is_empty() && !before_keyword.last().is_some_and(|&b| is_pdf_whitespace(b)) {
         return None;
     }
     let offset = trim_pdf_whitespace(offset);
@@ -287,7 +279,7 @@ fn footer_xref(bytes: &[u8]) -> Option<usize> {
 
 fn trim_pdf_whitespace_end(mut bytes: &[u8]) -> &[u8] {
     while let Some((&last, rest)) = bytes.split_last() {
-        if pdf_whitespace(last) {
+        if is_pdf_whitespace(last) {
             bytes = rest;
         } else {
             break;
@@ -298,7 +290,7 @@ fn trim_pdf_whitespace_end(mut bytes: &[u8]) -> &[u8] {
 
 fn trim_pdf_whitespace(mut bytes: &[u8]) -> &[u8] {
     while let Some((&first, rest)) = bytes.split_first() {
-        if pdf_whitespace(first) {
+        if is_pdf_whitespace(first) {
             bytes = rest;
         } else {
             break;
@@ -604,7 +596,7 @@ fn bind_contents(
                 .iter()
                 .copied()
                 .enumerate()
-                .filter(|(_, byte)| !pdf_whitespace(*byte));
+                .filter(|(_, byte)| !is_pdf_whitespace(*byte));
             let Some((first_index, first)) = digits.next() else {
                 return false;
             };
@@ -794,10 +786,6 @@ fn find_mutable_literal_byte(raw: &[u8], decoded: &[u8]) -> Option<(usize, usize
         d += 1;
     }
     None
-}
-
-fn pdf_whitespace(byte: u8) -> bool {
-    matches!(byte, 0 | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
 }
 
 fn check_detached(

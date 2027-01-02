@@ -630,6 +630,77 @@ fn type1_pfb_and_type3_charprocs_fonts() {
 }
 
 #[test]
+fn type1_cached_glyph_preserves_advance_width() {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let pfb_id = doc.add_object(Stream::new(Dictionary::new(), build_minimal_pfb()));
+    let t1_desc_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"FontDescriptor".to_vec())),
+        ("FontName", Object::Name(b"TestT1".to_vec())),
+        ("FontFile", Object::Reference(pfb_id)),
+    ]));
+    // Deliberately omit /Widths so advance width comes strictly from the Type 1 charstring hsbw (600).
+    let t1_font_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Font".to_vec())),
+        ("Subtype", Object::Name(b"Type1".to_vec())),
+        ("BaseFont", Object::Name(b"TestT1".to_vec())),
+        ("FontDescriptor", Object::Reference(t1_desc_id)),
+    ]));
+    let resources_id = doc.add_object(Dictionary::from_iter([(
+        "Font",
+        Object::Dictionary(Dictionary::from_iter([(
+            "F1",
+            Object::Reference(t1_font_id),
+        )])),
+    )]));
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 20.into()]),
+            Operation::new("Td", vec![10.into(), 50.into()]),
+            Operation::new(
+                "Tj",
+                vec![Object::String(b"AAA".to_vec(), StringFormat::Literal)],
+            ),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(Dictionary::new(), content.encode().unwrap()));
+    let page_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Page".to_vec())),
+        ("Parent", Object::Reference(pages_id)),
+        ("Resources", Object::Reference(resources_id)),
+        (
+            "MediaBox",
+            Object::Array(vec![0.into(), 0.into(), 200.into(), 100.into()]),
+        ),
+        ("Contents", Object::Reference(content_id)),
+    ]));
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(Dictionary::from_iter([
+            ("Type", Object::Name(b"Pages".to_vec())),
+            ("Kids", Object::Array(vec![Object::Reference(page_id)])),
+            ("Count", Object::Integer(1)),
+        ])),
+    );
+    let catalog_id = doc.add_object(Dictionary::from_iter([
+        ("Type", Object::Name(b"Catalog".to_vec())),
+        ("Pages", Object::Reference(pages_id)),
+    ]));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    let pdf = save_doc(&mut doc);
+
+    let page = render_pdf_page_svg(&pdf, 1).expect("render repeated Type 1 glyphs");
+    // Single cached <path id="g0"> reused for all 3 occurrences with uniform 12.00pt advance (600 * 0.001 * 20).
+    assert_eq!(page.svg.matches(r#"<path id="g0""#).count(), 1);
+    assert_eq!(page.svg.matches(r##"<use href="#g0""##).count(), 3);
+    assert!(page.svg.contains("10.00 50.00)"), "svg={}", page.svg);
+    assert!(page.svg.contains("22.00 50.00)"), "svg={}", page.svg);
+    assert!(page.svg.contains("34.00 50.00)"), "svg={}", page.svg);
+}
+
+#[test]
 fn link_annotations_synthesized_ap_and_page_labels() {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();

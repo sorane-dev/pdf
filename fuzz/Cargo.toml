@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 sorane-pdf = { path = "..", features = ["pades"] }
-sorane-trust = { version = "0.2.0", default-features = false, features = ["verification"] }
+sorane-trust = { version = "0.2.2", default-features = false, features = ["verification"] }
 
 [[bin]]
 name = "fuzz_inspect"

@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use lopdf::{Dictionary, Document, Object, Stream};
 
+use crate::util::obj_f64;
+
 const MAX_COLOR_DEPTH: usize = 6;
 const MAX_FUNC_DEPTH: usize = 6;
 const MAX_SAMPLED_FUNC_BYTES: usize = 256 * 1024;
@@ -1488,14 +1490,6 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
 // ---------------------------------------------------------------------------
 // Dictionary helpers
 // ---------------------------------------------------------------------------
-
-fn obj_f64(o: &Object) -> Option<f64> {
-    match o {
-        Object::Integer(i) => Some(*i as f64),
-        Object::Real(f) if f.is_finite() => Some(*f),
-        _ => None,
-    }
-}
 
 fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
     match obj {

@@ -8,7 +8,7 @@ use std::{
     fmt::Write as _,
 };
 
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -16,7 +16,9 @@ use crate::{
     error::PdfError,
     render::{self, PdfRenderedPage},
     text,
-    util::{decode_pdf_text_string, escape_xml, looks_like_xml, truncate_chars},
+    util::{
+        decode_pdf_text_string, escape_xml, load_pdf_mem_bounded, looks_like_xml, truncate_chars,
+    },
     xmp::{self, PdfAConformance},
 };
 
@@ -246,26 +248,15 @@ fn load_pdf_bounded(bytes: &[u8], password: Option<&str>) -> Result<LoadedPdf, P
             "input does not carry a valid %PDF- header".into(),
         ));
     }
-    let load = |strict| {
-        Document::load_mem_with_options(
-            bytes,
-            LoadOptions {
-                strict,
-                password: password.map(str::to_owned),
-                max_decompressed_size: Some(MAX_PDF_STREAM_BYTES),
-                ..LoadOptions::default()
-            },
-        )
-    };
-    let mut doc = match load(true) {
+    let mut doc = match load_pdf_mem_bounded(bytes, password, MAX_PDF_STREAM_BYTES) {
         Ok(d) => d,
         Err(lopdf::Error::InvalidPassword) => {
             return Err(PdfError::InvalidPdf(
                 "failed to decrypt PDF with provided password: invalid password".into(),
             ));
         }
-        Err(_) => {
-            load(false).map_err(|e| PdfError::InvalidPdf(format!("failed to parse PDF: {e}")))?
+        Err(e) => {
+            return Err(PdfError::InvalidPdf(format!("failed to parse PDF: {e}")));
         }
     };
 

@@ -10,10 +10,13 @@
 
 use std::collections::BTreeSet;
 
-use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 
-use crate::util::{decode_pdf_text_string, detect_unsafe_xmp_construct, looks_like_xml};
+use crate::util::{
+    decode_pdf_text_string, detect_unsafe_xmp_construct, is_pdf_whitespace, load_pdf_mem_bounded,
+    looks_like_xml,
+};
 
 const MAX_PDF_AUDIT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
@@ -227,17 +230,7 @@ pub fn audit_pdf_security_with_options(
         return finalize_report(bytes.len(), true, findings, xml_payloads);
     }
 
-    let load = |strict| {
-        Document::load_mem_with_options(
-            bytes,
-            LoadOptions {
-                strict,
-                max_decompressed_size: Some(MAX_PDF_STREAM_BYTES),
-                ..LoadOptions::default()
-            },
-        )
-    };
-    let doc = match load(true).or_else(|_| load(false)) {
+    let doc = match load_pdf_mem_bounded(bytes, None, MAX_PDF_STREAM_BYTES) {
         Ok(d) => d,
         Err(err) => {
             push_finding(
@@ -739,17 +732,8 @@ pub(crate) fn classify_post_signature_update(
         return PostUpdateKind::ContentModified;
     }
 
-    let load_prefix = |strict| {
-        Document::load_mem_with_options(
-            &full_pdf[..sig_end],
-            LoadOptions {
-                strict,
-                max_decompressed_size: Some(MAX_PDF_STREAM_BYTES),
-                ..LoadOptions::default()
-            },
-        )
-    };
-    let Ok(prefix_doc) = load_prefix(true).or_else(|_| load_prefix(false)) else {
+    let Ok(prefix_doc) = load_pdf_mem_bounded(&full_pdf[..sig_end], None, MAX_PDF_STREAM_BYTES)
+    else {
         return PostUpdateKind::ContentModified;
     };
     if prefix_doc.objects.len() > MAX_PDF_OBJECTS {
@@ -1622,10 +1606,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn is_pdf_whitespace(b: u8) -> bool {
-    matches!(b, 0 | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
 }
 
 fn is_pdf_delimiter(b: u8) -> bool {
