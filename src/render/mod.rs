@@ -9,6 +9,7 @@
 //! zero external network or plugin dependencies.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     sync::Arc,
@@ -16,7 +17,6 @@ use std::{
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content};
 use serde::{Deserialize, Serialize};
-use sorane_trust::base64_encode;
 
 use super::{
     ccitt::{CcittParams, decode_ccitt_to_1bit},
@@ -30,7 +30,7 @@ use super::{
     ttf::{TtfFont, extract_opentype_cff, extract_opentype_cff2},
     type1::Type1Font,
 };
-use crate::util::{decode_pdf_text_string, escape_xml, obj_f64};
+use crate::util::{Mat, decode_pdf_text_string, escape_xml, obj_f64};
 
 const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -49,13 +49,17 @@ const MAX_ANNOTS_PER_PAGE: usize = 512;
 mod annotations;
 mod fonts;
 mod images;
+mod paint;
+mod png;
 mod state;
 mod stream;
+mod text;
 
 pub(crate) use annotations::page_geometry;
 use annotations::*;
 use fonts::*;
 use images::*;
+use png::*;
 use state::*;
 use stream::*;
 
@@ -158,8 +162,9 @@ fn render_page_with_cache<'a, 'c>(
             .find_map(|id| doc.get_dictionary(id).ok())
     });
 
-    let mut renderer = PageRenderer::new(doc, embedded_fonts, ocg, geom);
-    renderer.run_stream(&content_bytes, res_dict, fonts, 0);
-    renderer.render_page_annotations(page_id, res_dict, page_id_to_num);
+    let root_fonts = FontScope::root(fonts);
+    let mut renderer = PageRenderer::new(doc, embedded_fonts, ocg, geom, res_dict);
+    renderer.run_stream(&content_bytes, res_dict, root_fonts, 0);
+    renderer.render_page_annotations(page_id, res_dict, root_fonts, page_id_to_num);
     Some(renderer.finish(page_num))
 }

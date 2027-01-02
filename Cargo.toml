@@ -26,34 +26,32 @@ required-features = ["cli"]
 [features]
 default = []
 cli = ["pades", "jp-trust-anchors", "dep:pem-rfc7468"]
-pades = ["sorane-trust/verification", "dep:der", "dep:hex", "dep:sha2"]
+pades = ["sorane-trust/verification", "dep:der", "dep:js-sys"]
 jp-trust-anchors = ["sorane-trust/jp-trust-anchors"]
 experimental-pqc = ["pades", "sorane-trust/experimental-pqc"]
-wasm = ["dep:wasm-bindgen", "dep:js-sys"]
+wasm = ["dep:wasm-bindgen"]
 wasm-full = ["wasm", "pades", "jp-trust-anchors"]
 
 [dependencies]
-der = { version = "0.8", features = ["alloc", "derive"], default-features = false, optional = true }
+der = { version = "0.8", features = ["alloc", "oid"], default-features = false, optional = true }
 hayro-jbig2 = { version = "0.5", default-features = false, features = ["std"] }
 hayro-jpeg2000 = { version = "0.6", default-features = false, features = ["std"] }
-hex = { version = "0.4", optional = true }
 miniz_oxide = "0.9"
 pem-rfc7468 = { version = "1", features = ["alloc"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.11", default-features = false, features = ["oid"], optional = true }
 sorane-trust = { version = "0.2.2", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 lopdf = { version = "0.48", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = { version = "=0.3.109", optional = true }
+js-sys = { version = "=0.3.109", default-features = false, features = ["std"], optional = true }
 lopdf = { version = "0.48", default-features = false, features = ["wasm_js"] }
 wasm-bindgen = { version = "=0.2.132", optional = true }
 
 [dev-dependencies]
-p256 = { version = "0.14.0", default-features = false, features = ["ecdsa"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
 
 [profile.wasm-release]
 inherits = "release"

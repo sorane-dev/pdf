@@ -12,7 +12,7 @@ use sorane_trust::{all_trust_presets, base64_encode};
 use sorane_trust::{
     CmsSignOptions, DigestAlgorithm, SignatureAlgorithm, SignatureValidation,
     decode_standard_base64,
-    pki::{CertificateValidationOptions, CertificateValidator},
+    pki::{CertificateValidationOptions, CertificateValidator, TimestampValidator},
 };
 
 use crate::{
@@ -149,13 +149,8 @@ pub fn render_pdf_pages_html_with_password_str(
     password: Option<&str>,
 ) -> Result<String, PdfError> {
     let limit = max_pages.unwrap_or(16).clamp(1, 64);
-    let (info, pages) = match password {
-        Some(pw) => (
-            inspect_pdf_with_password(bytes, pw)?,
-            render_pdf_pages_svg_with_password(bytes, limit, pw)?,
-        ),
-        None => (inspect_pdf(bytes)?, render_pdf_pages_svg(bytes, limit)?),
-    };
+    let (info, pages) =
+        crate::inspect::inspect_and_render_pages_with_password(bytes, limit, password)?;
     Ok(render_pdf_pages_html(&info, &pages))
 }
 
@@ -221,36 +216,22 @@ pub fn embed_pdf_a3_hybrid_bytes(
 /// Return bundled Japanese public-document CA trust presets as JSON (empty array unless
 /// `jp-trust-anchors` feature is enabled).
 pub fn trust_presets_json() -> Result<String, PdfError> {
+    let map_anchor = |a: &sorane_trust::PublicTrustAnchor| TrustAnchorJson {
+        id: a.id,
+        label: a.label,
+        source_url: a.source_url,
+        fingerprint_source_url: a.fingerprint_source_url,
+        sha256: a.sha256,
+        der_base64: base64_encode(a.der),
+    };
     let presets: Vec<TrustPresetJson<'_>> = all_trust_presets()
         .iter()
         .map(|preset| TrustPresetJson {
             id: preset.id,
             label: preset.label,
             default_enabled: preset.default_enabled,
-            anchors: preset
-                .anchors
-                .iter()
-                .map(|a| TrustAnchorJson {
-                    id: a.id,
-                    label: a.label,
-                    source_url: a.source_url,
-                    fingerprint_source_url: a.fingerprint_source_url,
-                    sha256: a.sha256,
-                    der_base64: base64_encode(a.der),
-                })
-                .collect(),
-            intermediates: preset
-                .intermediates
-                .iter()
-                .map(|a| TrustAnchorJson {
-                    id: a.id,
-                    label: a.label,
-                    source_url: a.source_url,
-                    fingerprint_source_url: a.fingerprint_source_url,
-                    sha256: a.sha256,
-                    der_base64: base64_encode(a.der),
-                })
-                .collect(),
+            anchors: preset.anchors.iter().map(map_anchor).collect(),
+            intermediates: preset.intermediates.iter().map(map_anchor).collect(),
         })
         .collect();
     serialize_json(&presets)
@@ -354,7 +335,7 @@ struct VisibleSignatureJson {
 }
 
 #[cfg(feature = "pades")]
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct PadesSignOptionsJson {
     digest_algorithm: Option<String>,
     signature_algorithm: Option<String>,
@@ -414,9 +395,10 @@ pub fn verify_pdf_signatures_with_trust_json(
     options.ocsp_responses = ocsp_responses;
     options.require_revocation = require_revocation;
     let validator = CertificateValidator::new(&options)?;
+    let tsa_validator = TimestampValidator::new(&options)?;
     let policy = SignatureValidation {
         signer: Some(&validator),
-        tsa: None,
+        tsa: Some(&tsa_validator),
     };
     let report = verify_pdf_signatures(bytes, policy)?;
     serialize_json(&report)
@@ -467,20 +449,7 @@ pub fn prepare_pades_signature_from_json(
 ) -> Result<PreparedPadesSignature, PdfError> {
     let parsed: PadesSignOptionsJson = match options_json.filter(|s| !s.trim().is_empty()) {
         Some(raw) => parse_json(raw, "PAdES sign options")?,
-        None => PadesSignOptionsJson {
-            digest_algorithm: None,
-            signature_algorithm: None,
-            field_name: None,
-            signer_name: None,
-            reason: None,
-            location: None,
-            signing_time_unix_seconds: None,
-            doc_mdp_permission: None,
-            reserved_contents_bytes: None,
-            include_algorithm_protection: None,
-            include_ess_issuer_serial: None,
-            visible_signature: None,
-        },
+        None => PadesSignOptionsJson::default(),
     };
 
     let digest_alg = match parsed.digest_algorithm.as_deref() {

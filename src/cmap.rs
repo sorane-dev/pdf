@@ -228,12 +228,11 @@ impl<'a> FontTextDecoder<'a> {
             }
             DecodeStrategy::Utf16Be => {
                 let slice = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
-                let units: Vec<u16> = slice
+                let units = slice
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|&p| u16::from_be_bytes(p))
-                    .collect();
+                    .map(|&p| u16::from_be_bytes(p));
                 for ch in char::decode_utf16(units).flatten() {
                     push_cleaned_char(out, ch, self.is_dfhs_kanpo);
                 }
@@ -289,11 +288,11 @@ fn descendant_cid_collection(doc: &Document, font_dict: &Dictionary) -> Option<(
     let reg = csi
         .get_deref(b"Registry", doc)
         .ok()
-        .and_then(|o| lopdf::decode_text_string(o).ok())?;
+        .and_then(crate::util::decode_pdf_text_string)?;
     let ord = csi
         .get_deref(b"Ordering", doc)
         .ok()
-        .and_then(|o| lopdf::decode_text_string(o).ok())?;
+        .and_then(crate::util::decode_pdf_text_string)?;
     Some((reg, ord))
 }
 

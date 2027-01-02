@@ -4,6 +4,8 @@
 //! (CCITT Group 3 1D, `K == 0`) 1-bit fax decoder for PDF `/CCITTFaxDecode`
 //! Image XObjects.
 
+use crate::util::BitReader;
+
 /// Parameters extracted from a PDF `/DecodeParms` dictionary for `/CCITTFaxDecode`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CcittParams {
@@ -161,24 +163,24 @@ fn decode_1d_line(reader: &mut BitReader<'_>, cur_line: &mut [u8]) -> bool {
 }
 
 fn skip_eol_if_present(reader: &mut BitReader<'_>) {
-    let saved = reader.bit_pos;
+    let saved = reader.position();
     let mut zeros = 0usize;
     while let Some(b) = reader.read_bit() {
         if b == 0 {
             zeros += 1;
             if zeros > 32 {
-                reader.bit_pos = saved;
+                reader.seek(saved);
                 return;
             }
         } else {
             if zeros >= 11 {
                 return;
             }
-            reader.bit_pos = saved;
+            reader.seek(saved);
             return;
         }
     }
-    reader.bit_pos = saved;
+    reader.seek(saved);
 }
 
 fn find_b1(ref_line: &[u8], a0: isize, a0_color: u8) -> usize {
@@ -263,13 +265,10 @@ fn read_2d_mode(reader: &mut BitReader<'_>) -> Option<Mode2D> {
 }
 
 fn read_run_length(reader: &mut BitReader<'_>, color: u8) -> Option<usize> {
+    let lut = if color == 0 { white_lut() } else { black_lut() };
     let mut total = 0usize;
     for _ in 0..32 {
-        let len = if color == 0 {
-            read_huffman(reader, WHITE_CODES)?
-        } else {
-            read_huffman(reader, BLACK_CODES)?
-        };
+        let len = read_huffman(reader, lut)?;
         total = total.saturating_add(len as usize);
         if len < 64 {
             return Some(total);
@@ -278,45 +277,58 @@ fn read_run_length(reader: &mut BitReader<'_>, color: u8) -> Option<usize> {
     Some(total)
 }
 
-fn read_huffman(reader: &mut BitReader<'_>, table: &[(u16, u8, u16)]) -> Option<u16> {
-    let mut code: u16 = 0;
-    for bits in 1..=13u8 {
-        let bit = reader.read_bit()?;
-        code = (code << 1) | u16::from(bit);
-        for &(pat, len, run) in table {
-            if len == bits && pat == code {
-                return Some(run);
-            }
-        }
+const HUFFMAN_LUT_BITS: usize = 13;
+const HUFFMAN_LUT_SIZE: usize = 1 << HUFFMAN_LUT_BITS;
+
+fn build_huffman_lut(primary: &[(u16, u8, u16)]) -> Vec<u32> {
+    let mut lut = vec![0u32; HUFFMAN_LUT_SIZE];
+    for &(pat, len, run) in primary.iter().chain(EXTENDED_MAKEUP_CODES.iter()) {
+        let shift = HUFFMAN_LUT_BITS - usize::from(len);
+        let base = usize::from(pat) << shift;
+        let span = 1usize << shift;
+        let entry = (u32::from(len) << 16) | u32::from(run);
+        lut[base..base + span].fill(entry);
     }
-    None
+    lut
 }
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
+fn white_lut() -> &'static [u32] {
+    static LUT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| build_huffman_lut(WHITE_CODES))
 }
 
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
-    }
-
-    fn read_bit(&mut self) -> Option<u8> {
-        let byte_idx = self.bit_pos >> 3;
-        let bit_idx = 7 - (self.bit_pos & 7);
-        let b = *self.data.get(byte_idx)?;
-        self.bit_pos += 1;
-        Some((b >> bit_idx) & 1)
-    }
-
-    fn align_byte(&mut self) {
-        let rem = self.bit_pos & 7;
-        if rem != 0 {
-            self.bit_pos += 8 - rem;
-        }
-    }
+fn black_lut() -> &'static [u32] {
+    static LUT: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| build_huffman_lut(BLACK_CODES))
 }
+
+fn read_huffman(reader: &mut BitReader<'_>, lut: &[u32]) -> Option<u16> {
+    let (bits, avail) = reader.peek_bits_u16(HUFFMAN_LUT_BITS);
+    let entry = lut[usize::from(bits)];
+    let len = (entry >> 16) as usize;
+    if len == 0 || len > avail {
+        return None;
+    }
+    reader.consume_bits(len);
+    Some((entry & 0xFFFF) as u16)
+}
+
+// ITU-T Rec. T.4 Table 2/T.4 — Extended make-up codes shared by white and black runs
+const EXTENDED_MAKEUP_CODES: &[(u16, u8, u16)] = &[
+    (0b00000001000, 11, 1792),
+    (0b00000001100, 11, 1856),
+    (0b00000001101, 11, 1920),
+    (0b000000010010, 12, 1984),
+    (0b000000010011, 12, 2048),
+    (0b000000010100, 12, 2112),
+    (0b000000010101, 12, 2176),
+    (0b000000010110, 12, 2240),
+    (0b000000010111, 12, 2304),
+    (0b000000011100, 12, 2368),
+    (0b000000011101, 12, 2432),
+    (0b000000011110, 12, 2496),
+    (0b000000011111, 12, 2560),
+];
 
 // ITU-T Rec. T.4 Table 1/T.4 — White run-length codes: (code, bit_len, run_len)
 const WHITE_CODES: &[(u16, u8, u16)] = &[
@@ -413,20 +425,6 @@ const WHITE_CODES: &[(u16, u8, u16)] = &[
     (0b010011010, 9, 1600),
     (0b011000, 6, 1664),
     (0b010011011, 9, 1728),
-    // Extended make-up codes (shared)
-    (0b00000001000, 11, 1792),
-    (0b00000001100, 11, 1856),
-    (0b00000001101, 11, 1920),
-    (0b000000010010, 12, 1984),
-    (0b000000010011, 12, 2048),
-    (0b000000010100, 12, 2112),
-    (0b000000010101, 12, 2176),
-    (0b000000010110, 12, 2240),
-    (0b000000010111, 12, 2304),
-    (0b000000011100, 12, 2368),
-    (0b000000011101, 12, 2432),
-    (0b000000011110, 12, 2496),
-    (0b000000011111, 12, 2560),
 ];
 
 // ITU-T Rec. T.4 Table 1/T.4 — Black run-length codes: (code, bit_len, run_len)
@@ -524,20 +522,6 @@ const BLACK_CODES: &[(u16, u8, u16)] = &[
     (0b0000001011011, 13, 1600),
     (0b0000001100100, 13, 1664),
     (0b0000001100101, 13, 1728),
-    // Extended make-up codes (shared)
-    (0b00000001000, 11, 1792),
-    (0b00000001100, 11, 1856),
-    (0b00000001101, 11, 1920),
-    (0b000000010010, 12, 1984),
-    (0b000000010011, 12, 2048),
-    (0b000000010100, 12, 2112),
-    (0b000000010101, 12, 2176),
-    (0b000000010110, 12, 2240),
-    (0b000000010111, 12, 2304),
-    (0b000000011100, 12, 2368),
-    (0b000000011101, 12, 2432),
-    (0b000000011110, 12, 2496),
-    (0b000000011111, 12, 2560),
 ];
 
 #[cfg(test)]

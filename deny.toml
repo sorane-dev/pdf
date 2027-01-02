@@ -47,6 +47,7 @@ deny = [
   { crate = "sorane-egov-filing", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
   { crate = "sorane-egov-law", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
   { crate = "sorane-etax", reason = "ADR-0001: AGPL-3.0-only downstream crate must never flow into Layer 0-2" },
+  { crate = "sorane-xml", reason = "ARCH-LIC-02: sorane-pdf must not depend on sorane-xml" },
 ]
 skip = []
 skip-tree = []

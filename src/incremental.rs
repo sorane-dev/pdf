@@ -7,10 +7,14 @@ use std::io::Write as _;
 
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId, StringFormat};
 
-use crate::{audit::is_pdf_bytes, error::PdfError};
+use crate::{
+    audit::is_pdf_bytes,
+    error::PdfError,
+    util::{DEFAULT_MAX_PDF_BYTES, DEFAULT_MAX_PDF_STREAM_BYTES, is_pdf_whitespace},
+};
 
-pub(crate) const MAX_UPDATE_INPUT_BYTES: usize = 32 * 1024 * 1024;
-pub(crate) const MAX_UPDATE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_UPDATE_INPUT_BYTES: usize = DEFAULT_MAX_PDF_BYTES;
+pub(crate) const MAX_UPDATE_STREAM_BYTES: usize = DEFAULT_MAX_PDF_STREAM_BYTES;
 
 /// Strictly parse an unencrypted PDF and return `(doc, prev_startxref_offset)`.
 pub(crate) fn load_updatable_pdf(pdf_bytes: &[u8]) -> Result<(Document, usize), PdfError> {
@@ -45,23 +49,71 @@ pub(crate) fn load_updatable_pdf(pdf_bytes: &[u8]) -> Result<(Document, usize), 
     Ok((doc, prev_xref))
 }
 
-fn find_last_startxref(bytes: &[u8]) -> Result<usize, PdfError> {
-    let tail_start = bytes.len().saturating_sub(2048);
+/// Strictly locate the trailing `startxref <offset> %%EOF` offset in `bytes` (within the final `window` bytes).
+pub(crate) fn find_footer_startxref(bytes: &[u8], window: usize) -> Option<usize> {
+    let tail_start = bytes.len().saturating_sub(window);
     let tail = &bytes[tail_start..];
-    let needle = b"startxref";
-    let rel = tail
-        .windows(needle.len())
-        .rposition(|w| w == needle)
-        .ok_or_else(|| PdfError::InvalidPdf("PDF trailer missing startxref offset".into()))?;
-    let after = &tail[rel + needle.len()..];
-    let text = String::from_utf8_lossy(after);
-    let token = text
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| PdfError::InvalidPdf("missing numeric offset after startxref".into()))?;
-    token
-        .parse::<usize>()
-        .map_err(|_| PdfError::InvalidPdf(format!("invalid startxref offset '{token}'")))
+    let eof_pos = tail.windows(5).rposition(|w| w == b"%%EOF")?;
+    let after_eof = &tail[eof_pos + 5..];
+    if after_eof
+        .iter()
+        .any(|&b| !is_pdf_whitespace(b) && b != b'%' && b != b'\x00')
+    {
+        return None;
+    }
+    let before_eof = &tail[..eof_pos];
+    let before_eof_trimmed = trim_pdf_whitespace_end(before_eof);
+    if !before_eof[before_eof_trimmed.len()..]
+        .iter()
+        .any(|&b| matches!(b, b'\r' | b'\n'))
+    {
+        return None;
+    }
+    let separator = before_eof_trimmed
+        .iter()
+        .rposition(|&b| is_pdf_whitespace(b))?;
+    let (start, offset) = before_eof_trimmed.split_at(separator);
+    let before_keyword = trim_pdf_whitespace_end(start).strip_suffix(b"startxref")?;
+    if !before_keyword.is_empty() && !before_keyword.last().is_some_and(|&b| is_pdf_whitespace(b)) {
+        return None;
+    }
+    let offset = trim_pdf_whitespace(offset);
+    if offset.is_empty() || !offset.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let offset = std::str::from_utf8(offset).ok()?.parse().ok()?;
+    (offset < bytes.len()).then_some(offset)
+}
+
+fn find_last_startxref(bytes: &[u8]) -> Result<usize, PdfError> {
+    if let Some(offset) = find_footer_startxref(bytes, 2048) {
+        return Ok(offset);
+    }
+    Err(PdfError::InvalidPdf(
+        "PDF trailer missing valid startxref offset".into(),
+    ))
+}
+
+fn trim_pdf_whitespace_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if is_pdf_whitespace(last) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn trim_pdf_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = bytes.split_first() {
+        if is_pdf_whitespace(first) {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    trim_pdf_whitespace_end(bytes)
 }
 
 /// Append a standard incremental update revision containing `objects` to `original_pdf`.
@@ -138,7 +190,27 @@ pub(crate) fn write_indirect_object(out: &mut Vec<u8>, id: ObjectId, obj: &Objec
     out.extend_from_slice(b"\nendobj\n");
 }
 
+fn write_pdf_name(out: &mut Vec<u8>, name: &[u8]) {
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    out.push(b'/');
+    for &b in name {
+        if (0x21..=0x7E).contains(&b)
+            && !matches!(
+                b,
+                b'#' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
+        {
+            out.push(b);
+        } else {
+            out.push(b'#');
+            out.push(HEX_UPPER[(b >> 4) as usize]);
+            out.push(HEX_UPPER[(b & 0x0f) as usize]);
+        }
+    }
+}
+
 pub(crate) fn write_pdf_object(out: &mut Vec<u8>, obj: &Object) {
+    const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
     match obj {
         Object::Null => out.extend_from_slice(b"null"),
         Object::Boolean(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -148,26 +220,14 @@ pub(crate) fn write_pdf_object(out: &mut Vec<u8>, obj: &Object) {
         Object::Real(r) => {
             let _ = write!(out, "{r}");
         }
-        Object::Name(n) => {
-            out.push(b'/');
-            for &b in n {
-                if (0x21..=0x7E).contains(&b)
-                    && !matches!(
-                        b,
-                        b'#' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-                    )
-                {
-                    out.push(b);
-                } else {
-                    let _ = write!(out, "#{b:02X}");
-                }
-            }
-        }
+        Object::Name(n) => write_pdf_name(out, n),
         Object::String(bytes, fmt) => match fmt {
             StringFormat::Hexadecimal => {
+                out.reserve(bytes.len() * 2 + 2);
                 out.push(b'<');
                 for &b in bytes {
-                    let _ = write!(out, "{b:02x}");
+                    out.push(HEX_LOWER[(b >> 4) as usize]);
+                    out.push(HEX_LOWER[(b & 0x0f) as usize]);
                 }
                 out.push(b'>');
             }
@@ -198,10 +258,17 @@ pub(crate) fn write_pdf_object(out: &mut Vec<u8>, obj: &Object) {
         }
         Object::Dictionary(d) => write_pdf_dict(out, d),
         Object::Stream(s) => {
-            let mut dict = s.dict.clone();
-            dict.set("Length", Object::Integer(s.content.len() as i64));
-            write_pdf_dict(out, &dict);
-            out.extend_from_slice(b"\nstream\n");
+            out.extend_from_slice(b"<<");
+            for (k, v) in s.dict.iter() {
+                if k.as_slice() == b"Length" {
+                    continue;
+                }
+                out.push(b' ');
+                write_pdf_name(out, k);
+                out.push(b' ');
+                write_pdf_object(out, v);
+            }
+            let _ = write!(out, " /Length {} >>\nstream\n", s.content.len());
             out.extend_from_slice(&s.content);
             out.extend_from_slice(b"\nendstream");
         }
@@ -215,7 +282,7 @@ pub(crate) fn write_pdf_dict(out: &mut Vec<u8>, dict: &Dictionary) {
     out.extend_from_slice(b"<<");
     for (k, v) in dict.iter() {
         out.push(b' ');
-        write_pdf_object(out, &Object::Name(k.clone()));
+        write_pdf_name(out, k);
         out.push(b' ');
         write_pdf_object(out, v);
     }

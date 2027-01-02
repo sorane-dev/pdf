@@ -24,7 +24,6 @@ pub(super) struct FontInfo<'a> {
     pub(super) italic: bool,
     pub(super) is_cid: bool,
     pub(super) is_vertical: bool,
-    pub(super) is_identity_cid: bool,
     pub(super) embedded_font_id: Option<ObjectId>,
     pub(super) cid_to_gid_map: Option<Vec<u16>>,
     pub(super) encoding_names: BTreeMap<u8, String>,
@@ -71,18 +70,8 @@ impl FontInfo<'_> {
         if !self.has_explicit_widths {
             return None;
         }
-        let codes: Vec<u16> = if self.is_cid && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_be_bytes(c))
-                .collect()
-        } else {
-            bytes.iter().map(|&b| u16::from(b)).collect()
-        };
         let mut total = 0.0;
-        for code in codes {
+        for_each_char_code(bytes, self.is_cid, |code| {
             let ws = if code == 32 { word_spacing } else { 0.0 };
             if self.is_vertical {
                 let (w1, _, _) = self.vert_metrics(code, None);
@@ -91,8 +80,22 @@ impl FontInfo<'_> {
                 let w0 = self.horiz_width(code, None);
                 total += (w0 * 0.001 * font_size + char_spacing + ws) * h_scale;
             }
-        }
+        });
         Some(total)
+    }
+}
+
+/// Iterate character codes from a PDF string as 2-byte big-endian CIDs (when `two_byte` and even
+/// length) or 1-byte simple font codes without heap allocation.
+pub(super) fn for_each_char_code(bytes: &[u8], two_byte: bool, mut f: impl FnMut(u16)) {
+    if two_byte && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        for &chunk in bytes.as_chunks::<2>().0 {
+            f(u16::from_be_bytes(chunk));
+        }
+    } else {
+        for &b in bytes {
+            f(u16::from(b));
+        }
     }
 }
 
@@ -295,32 +298,34 @@ pub(super) fn parse_embedded_fonts<'c>(
 ) -> BTreeMap<ObjectId, EmbeddedFont<'c>> {
     let mut fonts = BTreeMap::new();
     for (&id, bytes) in buffers {
-        // 1. OpenType container (`OTTO` with `CFF ` or `CFF2` table)
-        if let Some(cff_slice) = extract_opentype_cff(bytes)
-            && let Some(cff) = CffFont::parse(cff_slice)
-        {
-            fonts.insert(id, EmbeddedFont::Cff(Box::new(cff)));
-            continue;
-        }
-        if let Some(otf2) = extract_opentype_cff2(bytes)
-            && let Some(cff2) = CffFont::parse_cff2(otf2.cff2, otf2.units_per_em, otf2.hmtx_widths)
-        {
-            fonts.insert(id, EmbeddedFont::Cff(Box::new(cff2)));
-            continue;
-        }
-        // 2. TrueType SFNT (`glyf` + `loca`)
-        if let Some(ttf) = TtfFont::parse(bytes) {
-            fonts.insert(id, EmbeddedFont::Ttf(ttf));
-            continue;
-        }
-        // 3. Raw CFF 1.0 (`/FontFile3 /CIDFontType0C` or `/Type1C`)
-        if let Some(cff) = CffFont::parse(bytes) {
-            fonts.insert(id, EmbeddedFont::Cff(Box::new(cff)));
-            continue;
-        }
-        // 4. Legacy Adobe Type 1 (`/FontFile` PFB/PFA)
-        if let Some(t1) = Type1Font::parse(bytes) {
-            fonts.insert(id, EmbeddedFont::Type1(Box::new(t1)));
+        match bytes.get(0..4) {
+            // 1. OpenType CFF / CFF2 container (`OTTO`)
+            Some(b"OTTO") => {
+                if let Some(cff_slice) = extract_opentype_cff(bytes)
+                    && let Some(cff) = CffFont::parse(cff_slice)
+                {
+                    fonts.insert(id, EmbeddedFont::Cff(Box::new(cff)));
+                } else if let Some(otf2) = extract_opentype_cff2(bytes)
+                    && let Some(cff2) =
+                        CffFont::parse_cff2(otf2.cff2, otf2.units_per_em, otf2.hmtx_widths)
+                {
+                    fonts.insert(id, EmbeddedFont::Cff(Box::new(cff2)));
+                }
+            }
+            // 2. TrueType SFNT (`glyf` + `loca`)
+            Some([0x00, 0x01, 0x00, 0x00] | b"true" | b"typ1") => {
+                if let Some(ttf) = TtfFont::parse(bytes) {
+                    fonts.insert(id, EmbeddedFont::Ttf(ttf));
+                }
+            }
+            // 3. Raw CFF 1.0 (`/FontFile3 /CIDFontType0C` or `/Type1C`) or Adobe Type 1 (`/FontFile`)
+            _ => {
+                if let Some(cff) = CffFont::parse(bytes) {
+                    fonts.insert(id, EmbeddedFont::Cff(Box::new(cff)));
+                } else if let Some(t1) = Type1Font::parse(bytes) {
+                    fonts.insert(id, EmbeddedFont::Type1(Box::new(t1)));
+                }
+            }
         }
     }
     fonts
@@ -332,7 +337,7 @@ pub(super) fn resolve_embedded_gid(
     code: u16,
 ) -> Option<usize> {
     match embedded {
-        EmbeddedFont::Cff(cff) => cff.resolve_gid(code, font.is_identity_cid),
+        EmbeddedFont::Cff(cff) => cff.resolve_gid(code),
         EmbeddedFont::Ttf(ttf) => {
             if font.is_cid {
                 if let Some(ref map) = font.cid_to_gid_map {
@@ -432,7 +437,6 @@ pub(super) fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> Font
     };
     let decoder = FontTextDecoder::from_font_dict(doc, dict, MAX_PAGE_CONTENT_BYTES);
 
-    let mut is_identity_cid = false;
     let mut default_w0 = if is_cid { 1000.0 } else { 500.0 };
     let mut w0 = BTreeMap::new();
     let mut default_vy = 880.0;
@@ -449,14 +453,6 @@ pub(super) fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> Font
             Object::Dictionary(d) => Some(d),
             _ => None,
         } {
-        if let Ok(csi) = desc_dict
-            .get_deref(b"CIDSystemInfo", doc)
-            .and_then(Object::as_dict)
-            && let Ok(ord) = csi.get_deref(b"Ordering", doc).and_then(Object::as_str)
-            && ord.eq_ignore_ascii_case(b"Identity")
-        {
-            is_identity_cid = true;
-        }
         if let Ok(dw) = desc_dict.get_deref(b"DW", doc)
             && let Some(v) = obj_f64(dw)
         {
@@ -564,7 +560,6 @@ pub(super) fn classify_font<'a>(doc: &'a Document, dict: &'a Dictionary) -> Font
         italic,
         is_cid,
         is_vertical,
-        is_identity_cid,
         embedded_font_id,
         cid_to_gid_map,
         encoding_names,
@@ -760,24 +755,30 @@ pub(super) fn decode_pdf_run(bytes: &[u8], font: Option<&FontInfo<'_>>) -> Strin
     }
     // Fallback: UTF-16BE with BOM or 2-byte CID UCS-2, else UTF-8 / Latin-1
     if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 4 {
-        let units: Vec<u16> = bytes[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_be_bytes(c))
-            .collect();
-        return strip_control_chars(&String::from_utf16_lossy(&units));
+        let decoded: String = char::decode_utf16(
+            bytes[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c)),
+        )
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .filter(|&c| !c.is_control() || c == ' ' || c == '\t')
+        .collect();
+        return decoded;
     }
     if font.is_some_and(|f| f.is_cid) && bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_be_bytes(c))
-            .collect();
-        let s = String::from_utf16_lossy(&units);
-        if s.chars().all(|c| !c.is_control() || c == ' ') {
-            return strip_control_chars(&s);
+        let decoded: String = char::decode_utf16(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c)),
+        )
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
+        if decoded.chars().all(|c| !c.is_control() || c == ' ') {
+            return strip_control_chars(&decoded);
         }
     }
     match std::str::from_utf8(bytes) {

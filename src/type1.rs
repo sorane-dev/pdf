@@ -35,11 +35,9 @@ pub(crate) struct Type1Font {
     encoding: BTreeMap<u8, String>,
     /// Decrypted `/Subrs` indexed by subroutine number.
     subrs: Vec<Option<Vec<u8>>>,
-    /// Decrypted `/CharStrings` keyed by PostScript glyph name.
-    charstrings: BTreeMap<String, Vec<u8>>,
-    /// Ordered list of glyph names so numeric GIDs can index cleanly.
-    glyph_names: Vec<String>,
-    /// Reverse map from glyph name to GID (`0..glyph_names.len()`).
+    /// Decrypted `/CharStrings` indexed by numeric GID (`0..charstrings.len()`).
+    charstrings: Vec<Vec<u8>>,
+    /// Map from PostScript glyph name to GID (`0..charstrings.len()`).
     name_to_gid: BTreeMap<String, usize>,
 }
 
@@ -64,17 +62,17 @@ impl Type1Font {
         let decrypted = decrypt_eexec(&encrypted_part)?;
         let len_iv = parse_len_iv(&decrypted).unwrap_or(4);
         let subrs = parse_subrs(&decrypted, len_iv);
-        let charstrings = parse_charstrings(&decrypted, len_iv);
-        if charstrings.is_empty() {
+        let raw_charstrings = parse_charstrings(&decrypted, len_iv);
+        if raw_charstrings.is_empty() {
             return None;
         }
 
-        let mut glyph_names = Vec::with_capacity(charstrings.len());
+        let mut charstrings = Vec::with_capacity(raw_charstrings.len());
         let mut name_to_gid = BTreeMap::new();
-        for name in charstrings.keys() {
-            let gid = glyph_names.len();
-            glyph_names.push(name.clone());
-            name_to_gid.insert(name.clone(), gid);
+        for (name, bytes) in raw_charstrings {
+            let gid = charstrings.len();
+            charstrings.push(bytes);
+            name_to_gid.insert(name, gid);
         }
 
         Some(Self {
@@ -83,9 +81,13 @@ impl Type1Font {
             encoding,
             subrs,
             charstrings,
-            glyph_names,
             name_to_gid,
         })
+    }
+
+    fn charstring_by_name(&self, name: &str) -> Option<&[u8]> {
+        let &gid = self.name_to_gid.get(name)?;
+        self.charstrings.get(gid).map(Vec::as_slice)
     }
 
     /// Resolve a character code (with optional PDF `/Encoding` glyph name override) to a GID.
@@ -112,8 +114,7 @@ impl Type1Font {
 
     /// Render a glyph by GID to an SVG path string in 1000-unit em space (Y-up).
     pub(crate) fn render_gid(&self, gid: usize) -> Option<Type1Glyph> {
-        let name = self.glyph_names.get(gid)?;
-        let cs = self.charstrings.get(name)?;
+        let cs = self.charstrings.get(gid)?;
         let mut vm = Type1Vm::new(self);
         vm.run(cs, 0)?;
         Some(Type1Glyph {
@@ -205,34 +206,12 @@ fn decode_hex_eexec(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decrypt Adobe Type 1 `eexec` ciphertext (`R = 55665`, skipping first 4 random salt bytes).
-fn decrypt_eexec(cipher: &[u8]) -> Option<Vec<u8>> {
-    if cipher.len() <= 4 {
-        return None;
-    }
-    let mut r: u16 = 55665;
-    let mut plain = Vec::with_capacity(cipher.len() - 4);
-    for (i, &c) in cipher.iter().enumerate() {
-        let p = c ^ (r >> 8) as u8;
-        r = (u16::from(c).wrapping_add(r))
-            .wrapping_mul(52845)
-            .wrapping_add(22719);
-        if i >= 4 {
-            plain.push(p);
-        }
-    }
-    Some(plain)
-}
-
-/// Decrypt a Type 1 CharString or Subr (`R = 4330`, skipping `len_iv` salt bytes).
-fn decrypt_charstring(cipher: &[u8], len_iv: usize) -> Vec<u8> {
-    if len_iv == 0 {
-        return cipher.to_vec();
-    }
+/// Adobe Type 1 linear-congruential stream cipher (`eexec`: `R = 55665, len_iv = 4`;
+/// CharString/Subr: `R = 4330, len_iv`).
+fn decrypt_type1_cipher(cipher: &[u8], mut r: u16, len_iv: usize) -> Vec<u8> {
     if cipher.len() <= len_iv {
         return Vec::new();
     }
-    let mut r: u16 = 4330;
     let mut plain = Vec::with_capacity(cipher.len() - len_iv);
     for (i, &c) in cipher.iter().enumerate() {
         let p = c ^ (r >> 8) as u8;
@@ -244,6 +223,20 @@ fn decrypt_charstring(cipher: &[u8], len_iv: usize) -> Vec<u8> {
         }
     }
     plain
+}
+
+/// Decrypt Adobe Type 1 `eexec` ciphertext (`R = 55665`, skipping first 4 random salt bytes).
+fn decrypt_eexec(cipher: &[u8]) -> Option<Vec<u8>> {
+    (cipher.len() > 4).then(|| decrypt_type1_cipher(cipher, 55665, 4))
+}
+
+/// Decrypt a Type 1 CharString or Subr (`R = 4330`, skipping `len_iv` salt bytes).
+fn decrypt_charstring(cipher: &[u8], len_iv: usize) -> Vec<u8> {
+    if len_iv == 0 {
+        cipher.to_vec()
+    } else {
+        decrypt_type1_cipher(cipher, 4330, len_iv)
+    }
 }
 
 fn parse_font_matrix(ascii: &[u8]) -> Option<[f64; 6]> {
@@ -457,6 +450,8 @@ struct Type1Vm<'a> {
     path: String,
     x: f64,
     y: f64,
+    offset_x: f64,
+    offset_y: f64,
     sbx: f64,
     width: f64,
     steps: usize,
@@ -474,6 +469,8 @@ impl<'a> Type1Vm<'a> {
             path: String::new(),
             x: 0.0,
             y: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
             sbx: 0.0,
             width: 500.0,
             steps: 0,
@@ -484,11 +481,11 @@ impl<'a> Type1Vm<'a> {
     }
 
     fn sx(&self, x: f64) -> f64 {
-        x * self.font.scale_x
+        (x + self.offset_x) * self.font.scale_x
     }
 
     fn sy(&self, y: f64) -> f64 {
-        y * self.font.scale_y
+        (y + self.offset_y) * self.font.scale_y
     }
 
     fn move_to(&mut self, x: f64, y: f64) {
@@ -723,7 +720,7 @@ impl<'a> Type1Vm<'a> {
                                 let saved_sbx = self.sbx;
                                 self.seac_depth += 1;
                                 if let Some(bname) = standard_encoding_name(bchar)
-                                    && let Some(bcs) = self.font.charstrings.get(bname)
+                                    && let Some(bcs) = self.font.charstring_by_name(bname)
                                     && self.run(bcs, depth + 1).is_none()
                                 {
                                     self.seac_depth -= 1;
@@ -732,28 +729,26 @@ impl<'a> Type1Vm<'a> {
                                 if self.steps <= MAX_T1_STEPS
                                     && self.path.len() < MAX_T1_PATH_BYTES
                                     && let Some(aname) = standard_encoding_name(achar)
-                                    && let Some(acs) = self.font.charstrings.get(aname)
+                                    && let Some(acs) = self.font.charstring_by_name(aname)
                                 {
                                     let mut sub = Type1Vm::new(self.font);
                                     sub.steps = self.steps;
                                     sub.seac_depth = self.seac_depth;
+                                    sub.offset_x = self.offset_x + adx + saved_sbx - asb;
+                                    sub.offset_y = self.offset_y + ady;
                                     let ok = sub.run(acs, depth + 1).is_some();
                                     self.steps = sub.steps;
                                     if !ok {
                                         self.seac_depth -= 1;
                                         return None;
                                     }
-                                    let ox = adx + saved_sbx - asb;
-                                    let oy = ady;
-                                    let shifted =
-                                        translate_svg_path(&sub.path, self.sx(ox), self.sy(oy));
-                                    if self.path.len().saturating_add(shifted.len())
+                                    if self.path.len().saturating_add(sub.path.len())
                                         > MAX_T1_PATH_BYTES
                                     {
                                         self.seac_depth -= 1;
                                         return None;
                                     }
-                                    self.path.push_str(&shifted);
+                                    self.path.push_str(&sub.path);
                                 }
                                 self.seac_depth -= 1;
                                 self.width = saved_width;
@@ -858,42 +853,6 @@ impl<'a> Type1Vm<'a> {
         }
         Some(())
     }
-}
-
-/// Translate numeric coordinate pairs inside an SVG path string (`M`/`L`/`C`/`Z`) by `(dx, dy)`.
-fn translate_svg_path(path: &str, dx: f64, dy: f64) -> String {
-    let mut out = String::with_capacity(path.len());
-    let mut tokens = path.split_whitespace();
-    while let Some(tok) = tokens.next() {
-        if tok == "Z" {
-            out.push_str("Z ");
-            continue;
-        }
-        let mut chars = tok.chars();
-        let Some(cmd) = chars.next() else { continue };
-        let rest = chars.as_str();
-        let pairs = match cmd {
-            'M' | 'L' => 1,
-            'C' => 3,
-            _ => continue,
-        };
-        out.push(cmd);
-        for p in 0..pairs {
-            let x_str = if p == 0 {
-                rest
-            } else {
-                match tokens.next() {
-                    Some(t) => t,
-                    None => break,
-                }
-            };
-            let Some(y_str) = tokens.next() else { break };
-            let x = x_str.parse::<f64>().unwrap_or(0.0) + dx;
-            let y = y_str.parse::<f64>().unwrap_or(0.0) + dy;
-            let _ = write!(out, "{x:.1} {y:.1} ");
-        }
-    }
-    out
 }
 
 /// Standard Adobe Type 1 encoding (ASCII subset + common accented glyphs for `seac`).
@@ -1079,22 +1038,19 @@ mod tests {
 
     #[test]
     fn callothersubr_huge_arg_count_and_self_referential_seac_do_not_oom_or_hang() {
-        let mut charstrings = BTreeMap::new();
-        // 255 <i32::MAX> (n), 139 (other=0), 12 16 (callothersubr), 14 (endchar)
-        charstrings.insert(
-            "A".to_owned(),
+        let charstrings = vec![
+            // 255 <i32::MAX> (n), 139 (other=0), 12 16 (callothersubr), 14 (endchar)
             vec![255, 0x3F, 0xFF, 0xFF, 0xFF, 139, 12, 16, 14],
-        );
-        // Self-referential seac: B calls seac(0, 10, 0, bchar=66 'B', achar=66 'B')
-        // 66 encoded as 139 + 66 = 205; 0 -> 139; 10 -> 149; seac -> 12 6
-        charstrings.insert("B".to_owned(), vec![139, 149, 139, 205, 205, 12, 6]);
+            // Self-referential seac: B calls seac(0, 10, 0, bchar=66 'B', achar=66 'B')
+            // 66 encoded as 139 + 66 = 205; 0 -> 139; 10 -> 149; seac -> 12 6
+            vec![139, 149, 139, 205, 205, 12, 6],
+        ];
         let font = Type1Font {
             scale_x: 1.0,
             scale_y: 1.0,
             encoding: BTreeMap::from([(65, "A".to_owned()), (66, "B".to_owned())]),
             subrs: Vec::new(),
             charstrings,
-            glyph_names: vec!["A".to_owned(), "B".to_owned()],
             name_to_gid: BTreeMap::from([("A".to_owned(), 0), ("B".to_owned(), 1)]),
         };
 

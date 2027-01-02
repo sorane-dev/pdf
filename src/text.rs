@@ -10,7 +10,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, content::Content};
 
 use super::{
     cmap::FontTextDecoder,
-    util::{decode_pdf_text_string, obj_f64},
+    util::{decode_pdf_text_string, obj_f64, resolve_dict},
 };
 
 const MAX_PAGE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
@@ -44,7 +44,6 @@ pub(crate) fn extract_page_text_and_mcids(
         font_size: 12.0,
         text_leading: 0.0,
         state_stack: Vec::new(),
-        in_text: false,
         tx: 0.0,
         ty: 0.0,
         line_x: 0.0,
@@ -86,7 +85,6 @@ struct TextExtractor<'a> {
     font_size: f64,
     text_leading: f64,
     state_stack: Vec<SavedState>,
-    in_text: bool,
     tx: f64,
     ty: f64,
     line_x: f64,
@@ -101,6 +99,13 @@ struct TextExtractor<'a> {
 }
 
 impl<'a> TextExtractor<'a> {
+    fn advance_line(&mut self) {
+        self.line_y -= self.text_leading;
+        self.tx = self.line_x;
+        self.ty = self.line_y;
+        self.push_newline_if_needed();
+    }
+
     fn run_stream(
         &mut self,
         stream_bytes: &[u8],
@@ -139,30 +144,24 @@ impl<'a> TextExtractor<'a> {
                     }
                 }
                 "BT" => {
-                    self.in_text = true;
                     self.tx = 0.0;
                     self.ty = 0.0;
                     self.line_x = 0.0;
                     self.line_y = 0.0;
                 }
-                "ET" => {
-                    self.in_text = false;
-                }
+                "ET" => {}
                 "Tf" => {
                     if let Some(Ok(name)) = op.operands.first().map(Object::as_name) {
                         self.cur_font_key = name.to_vec();
                     }
                     if let Some(sz) = op.operands.get(1).and_then(obj_f64)
-                        && sz.is_finite()
                         && sz.abs() > 0.0
                     {
                         self.font_size = sz.abs();
                     }
                 }
                 "TL" => {
-                    if let Some(tl) = op.operands.first().and_then(obj_f64)
-                        && tl.is_finite()
-                    {
+                    if let Some(tl) = op.operands.first().and_then(obj_f64) {
                         self.text_leading = tl;
                     }
                 }
@@ -210,10 +209,7 @@ impl<'a> TextExtractor<'a> {
                     }
                 }
                 "T*" => {
-                    self.line_y -= self.text_leading;
-                    self.tx = self.line_x;
-                    self.ty = self.line_y;
-                    self.push_newline_if_needed();
+                    self.advance_line();
                 }
                 "Tj" => {
                     if let Some(Object::String(bytes, _)) = op.operands.first() {
@@ -221,19 +217,13 @@ impl<'a> TextExtractor<'a> {
                     }
                 }
                 "'" => {
-                    self.line_y -= self.text_leading;
-                    self.tx = self.line_x;
-                    self.ty = self.line_y;
-                    self.push_newline_if_needed();
+                    self.advance_line();
                     if let Some(Object::String(bytes, _)) = op.operands.first() {
                         self.emit_text_run(bytes, fonts);
                     }
                 }
                 "\"" => {
-                    self.line_y -= self.text_leading;
-                    self.tx = self.line_x;
-                    self.ty = self.line_y;
-                    self.push_newline_if_needed();
+                    self.advance_line();
                     if let Some(Object::String(bytes, _)) = op.operands.get(2) {
                         self.emit_text_run(bytes, fonts);
                     }
@@ -448,14 +438,14 @@ impl<'a> TextExtractor<'a> {
         } else {
             None
         };
+        let mut mcid_entry = active_mcid.map(|mcid| self.mcid_texts.entry(mcid).or_default());
         for ch in s.chars().take(remaining) {
             self.out.push(ch);
             self.chars_written += 1;
-            if let Some(mcid) = active_mcid {
-                let entry = self.mcid_texts.entry(mcid).or_default();
-                if entry.len() < 32_768 {
-                    entry.push(ch);
-                }
+            if let Some(entry) = mcid_entry.as_deref_mut()
+                && entry.len() < 32_768
+            {
+                entry.push(ch);
             }
         }
     }
@@ -535,12 +525,7 @@ fn build_font_decoders<'a>(
         return map;
     };
     for (name, obj) in font_dict.iter() {
-        let dict = match obj {
-            Object::Reference(id) => doc.get_dictionary(*id).ok(),
-            Object::Dictionary(d) => Some(d),
-            _ => None,
-        };
-        if let Some(d) = dict {
+        if let Some(d) = resolve_dict(doc, obj) {
             map.insert(
                 name.clone(),
                 FontTextDecoder::from_font_dict(doc, d, MAX_CMAP_BYTES),

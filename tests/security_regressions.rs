@@ -566,114 +566,36 @@ fn inspect_embedded_file_safe_filename_neutralizes_traversal() {
 }
 
 #[cfg(feature = "pades")]
+mod common;
+
+#[cfg(feature = "pades")]
 mod pades_shadow_attack_tests {
     use super::*;
-    use p256::ecdsa::{DerSignature, SigningKey, signature::Signer};
+    use common::{EcdsaP256Signer, issue_p256_cert};
+    use p256::ecdsa::SigningKey;
     use sorane_pdf::{
-        PadesSignOptions, PdfRevisionPostUpdate, sign_pdf_pades, verify_pdf_signatures,
+        PadesSignOptions, PdfDssData, PdfRevisionPostUpdate, PdfVriEntry, append_pdf_dss,
+        sign_pdf_pades, verify_pdf_signatures,
     };
-    use sorane_trust::{
-        CmsSignOptions, CmsSigner, DigestAlgorithm, SignatureAlgorithm, SignatureValidation,
-        TrustError,
-    };
-
-    struct TestSigner {
-        key: SigningKey,
-        cert: Vec<u8>,
-    }
-
-    impl CmsSigner for TestSigner {
-        fn certificate_der(&self) -> &[u8] {
-            &self.cert
-        }
-        fn certificate_chain_der(&self) -> &[Vec<u8>] {
-            &[]
-        }
-        fn digest_algorithm(&self) -> DigestAlgorithm {
-            DigestAlgorithm::Sha256
-        }
-        fn signature_algorithm(&self) -> SignatureAlgorithm {
-            SignatureAlgorithm::EcdsaSha256
-        }
-        fn sign_signed_attrs(&self, signed_attrs_der: &[u8]) -> Result<Vec<u8>, TrustError> {
-            let sig: DerSignature = self.key.sign(signed_attrs_der);
-            Ok(sig.as_bytes().to_vec())
-        }
-    }
-
-    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + body.len());
-        out.push(tag);
-        let len = body.len();
-        if len < 0x80 {
-            out.push(len as u8);
-        } else if len <= 0xFF {
-            out.push(0x81);
-            out.push(len as u8);
-        } else {
-            out.push(0x82);
-            out.extend_from_slice(&(len as u16).to_be_bytes());
-        }
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn der_seq(items: &[Vec<u8>]) -> Vec<u8> {
-        let mut body = Vec::new();
-        for item in items {
-            body.extend_from_slice(item);
-        }
-        der_tlv(0x30, &body)
-    }
-
-    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
-        let mut body = Vec::with_capacity(1 + bytes.len());
-        body.push(0);
-        body.extend_from_slice(bytes);
-        der_tlv(0x03, &body)
-    }
-
-    fn issue_self_signed_cert(key: &SigningKey) -> Vec<u8> {
-        let sig_alg = der_seq(&[der_tlv(
-            0x06,
-            &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02],
-        )]);
-        let ec_alg = der_seq(&[
-            der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
-            der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
-        ]);
-        let pub_point = key.verifying_key().to_sec1_point(false);
-        let spki = der_seq(&[ec_alg, der_bit_string(pub_point.as_bytes())]);
-        let rdn = der_tlv(
-            0x31,
-            &der_seq(&[
-                der_tlv(0x06, &[0x55, 0x04, 0x03]),
-                der_tlv(0x0C, b"Shadow Test Signer"),
-            ]),
-        );
-        let name = der_seq(&[rdn]);
-        let validity = der_seq(&[
-            der_tlv(0x17, b"240101000000Z"),
-            der_tlv(0x17, b"350101000000Z"),
-        ]);
-        let tbs = der_seq(&[
-            der_tlv(0xA0, &der_tlv(0x02, &[2])),
-            der_tlv(0x02, &[1]),
-            sig_alg.clone(),
-            name.clone(),
-            validity,
-            name,
-            spki,
-        ]);
-        let sig: DerSignature = key.sign(&tbs);
-        der_seq(&[tbs, sig_alg, der_bit_string(sig.as_bytes())])
-    }
+    use sorane_trust::{CmsSignOptions, DigestAlgorithm, SignatureAlgorithm, SignatureValidation};
 
     fn sign_base_pdf() -> Vec<u8> {
         let base = build_clean_pdf();
         let key = SigningKey::from_bytes(&[0x33u8; 32].into()).unwrap();
-        let cert = issue_self_signed_cert(&key);
-        let signer = TestSigner { key, cert };
+        let cert_der = issue_p256_cert(
+            1,
+            "Shadow Test Signer",
+            "Shadow Test Signer",
+            &key,
+            &key,
+            false,
+            None,
+        );
+        let signer = EcdsaP256Signer {
+            key,
+            cert_der,
+            chain: Vec::new(),
+        };
         let opts = PadesSignOptions::new(CmsSignOptions::new(
             DigestAlgorithm::Sha256,
             SignatureAlgorithm::EcdsaSha256,
@@ -1040,4 +962,180 @@ trailer\n<< /Size 6 /Root 2 0 R /Info 1 0 R /Prev {base_xref} >>\nstartxref\n{in
             audit_tampered.findings
         );
     }
+
+    #[test]
+    fn repeated_append_pdf_dss_merges_existing_vri_entries() {
+        let signed = sign_base_pdf();
+        let vri_sha1_hex = "A1".repeat(20);
+        let dss1 = PdfDssData {
+            certs: vec![vec![0x30, 0x03, 0x01, 0x01, 0x01]],
+            crls: Vec::new(),
+            ocsps: Vec::new(),
+            vri_entries: vec![PdfVriEntry {
+                signature_sha1_hex: vri_sha1_hex.clone(),
+                certs: vec![vec![0x30, 0x03, 0x01, 0x01, 0x01]],
+                crls: vec![vec![0x30, 0x03, 0x01, 0x01, 0x02]],
+                ocsps: Vec::new(),
+            }],
+        };
+        let with_dss1 = append_pdf_dss(&signed, &dss1).expect("append first DSS");
+
+        let dss2 = PdfDssData {
+            certs: vec![vec![0x30, 0x03, 0x01, 0x01, 0x03]],
+            crls: Vec::new(),
+            ocsps: vec![vec![0x30, 0x03, 0x01, 0x01, 0x04]],
+            vri_entries: vec![PdfVriEntry {
+                signature_sha1_hex: vri_sha1_hex.clone(),
+                certs: vec![vec![0x30, 0x03, 0x01, 0x01, 0x03]],
+                crls: Vec::new(),
+                ocsps: vec![vec![0x30, 0x03, 0x01, 0x01, 0x04]],
+            }],
+        };
+        let with_dss2 = append_pdf_dss(&with_dss1, &dss2).expect("append second DSS");
+
+        let doc = Document::load_mem(&with_dss2).expect("reparse merged DSS PDF");
+        let catalog = doc.catalog().expect("catalog");
+        let dss_dict = catalog
+            .get_deref(b"DSS", &doc)
+            .and_then(Object::as_dict)
+            .expect("DSS dict");
+        let vri_dict = dss_dict
+            .get_deref(b"VRI", &doc)
+            .and_then(Object::as_dict)
+            .expect("VRI dict");
+        let entry = vri_dict
+            .get_deref(vri_sha1_hex.as_bytes(), &doc)
+            .and_then(Object::as_dict)
+            .expect("merged VRI entry");
+        let certs = entry
+            .get_deref(b"Cert", &doc)
+            .and_then(Object::as_array)
+            .expect("VRI Cert array");
+        let crls = entry
+            .get_deref(b"CRL", &doc)
+            .and_then(Object::as_array)
+            .expect("VRI CRL array");
+        let ocsps = entry
+            .get_deref(b"OCSP", &doc)
+            .and_then(Object::as_array)
+            .expect("VRI OCSP array");
+        assert_eq!(certs.len(), 2, "both VRI certs must be preserved");
+        assert_eq!(crls.len(), 1, "prior VRI CRL must be preserved");
+        assert_eq!(ocsps.len(), 1, "new VRI OCSP must be appended");
+    }
+}
+
+#[test]
+fn cyclic_page_labels_and_embedded_files_trees_terminate_cleanly() {
+    let mut doc = Document::load_mem(&build_clean_pdf()).expect("load clean PDF");
+
+    // Create a cyclic /PageLabels tree: node A -> Kids [A, A]
+    let pl_node_id = doc.new_object_id();
+    doc.objects.insert(
+        pl_node_id,
+        Object::Dictionary(Dictionary::from_iter([
+            (
+                "Nums",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Dictionary(Dictionary::from_iter([("S", Object::Name(b"r".to_vec()))])),
+                ]),
+            ),
+            (
+                "Kids",
+                Object::Array(vec![
+                    Object::Reference(pl_node_id),
+                    Object::Reference(pl_node_id),
+                ]),
+            ),
+        ])),
+    );
+
+    // Create a cyclic /Names /EmbeddedFiles tree: node B -> Kids [B, B]
+    let ef_node_id = doc.new_object_id();
+    doc.objects.insert(
+        ef_node_id,
+        Object::Dictionary(Dictionary::from_iter([(
+            "Kids",
+            Object::Array(vec![
+                Object::Reference(ef_node_id),
+                Object::Reference(ef_node_id),
+            ]),
+        )])),
+    );
+    let names_id = doc.add_object(Dictionary::from_iter([(
+        "EmbeddedFiles",
+        Object::Reference(ef_node_id),
+    )]));
+
+    let catalog_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    if let Ok(cat) = doc.get_dictionary_mut(catalog_id) {
+        cat.set("PageLabels", Object::Reference(pl_node_id));
+        cat.set("Names", Object::Reference(names_id));
+    }
+
+    let mut pdf_bytes = Vec::new();
+    doc.save_to(&mut pdf_bytes).expect("save cyclic tree PDF");
+
+    let info = inspect_pdf(&pdf_bytes).expect("inspect cyclic PDF must terminate");
+    assert_eq!(info.page_labels, vec!["i"]);
+
+    // embed_pdf_attachments walks the existing /EmbeddedFiles name tree before rebuilding it
+    let spec = PdfAttachmentSpec::new("test.txt", "text/plain", b"hello".to_vec());
+    let updated = embed_pdf_attachments(&pdf_bytes, &[spec]).expect("embed on cyclic tree PDF");
+    let info2 = inspect_pdf(&updated).expect("inspect updated PDF");
+    assert_eq!(info2.embedded_files.len(), 1);
+}
+
+#[test]
+fn post_signature_vri_hex_keys_starting_with_aa_af_ef_are_not_shadow_false_positives() {
+    for vri_key in [
+        "AA0123456789ABCDEF0123456789ABCDEF012345",
+        "AF0123456789ABCDEF0123456789ABCDEF012345",
+        "EF0123456789ABCDEF0123456789ABCDEF012345",
+    ] {
+        let update = format!(
+            "\n10 0 obj\n<< /DSS 11 0 R /VRI << /{vri_key} << /Cert [12 0 R] >> >> >>\nendobj\nstartxref\n10\n%%EOF\n"
+        );
+        assert_eq!(
+            classify_post_signature_bytes(update.as_bytes()),
+            PostUpdateKind::LtvOnly,
+            "VRI SHA-1 key /{vri_key} must not trigger forbidden-token false positive"
+        );
+    }
+}
+
+#[test]
+fn embedded_xml_with_multibyte_utf8_at_4096_boundary_and_xmp_rdf_list_prefix() {
+    // 1. Construct XML where a 3-byte Japanese character straddles byte offset 4096.
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><r>");
+    while xml.len() < 4095 {
+        xml.push('a');
+    }
+    xml.push('あ'); // bytes 4095..4098 straddle 4096
+    xml.push_str("</r>");
+    let base = build_clean_pdf();
+    let spec = PdfAttachmentSpec::new("invoice.xml", "application/xml", xml.into_bytes());
+    let with_xml = embed_pdf_attachments(&base, &[spec]).expect("embed XML");
+    let info = inspect_pdf(&with_xml).expect("inspect XML attachment");
+    assert_eq!(info.embedded_files.len(), 1);
+    assert!(
+        info.embedded_files[0].is_xml,
+        "XML with multi-byte UTF-8 straddling byte 4096 must still classify as XML"
+    );
+
+    // 2. XMP with `<rdf:list>` must not be mistaken for `<rdf:li>`
+    let xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+           xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <rdf:Description rdf:about="">
+      <dc:creator><rdf:Seq><rdf:list>WRONG</rdf:list><rdf:li>Right Author</rdf:li></rdf:Seq></dc:creator>
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#;
+    let with_xmp = sorane_pdf::embed_pdf_xmp(&base, xmp).expect("embed XMP");
+    let xmp_info = inspect_pdf(&with_xmp).expect("inspect XMP");
+    assert_eq!(xmp_info.author.as_deref(), Some("Right Author"));
 }

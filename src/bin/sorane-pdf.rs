@@ -101,6 +101,13 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, err: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| err.to_owned())
+}
+
 fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<&str> = None;
     let mut password: Option<&str> = None;
@@ -109,10 +116,7 @@ fn cmd_inspect(args: &[String]) -> Result<ExitCode, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--json" => json = true,
-            "--password" => {
-                i += 1;
-                password = Some(args.get(i).ok_or("--password requires a value")?);
-            }
+            "--password" => password = Some(next_arg(args, &mut i, "--password requires a value")?),
             a if !a.starts_with('-') && input.is_none() => input = Some(a),
             other => return Err(format!("unexpected argument '{other}'")),
         }
@@ -183,28 +187,22 @@ fn cmd_render(args: &[String]) -> Result<ExitCode, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--page" => {
-                i += 1;
-                let v = args.get(i).ok_or("--page requires a 1-based page number")?;
+                let v = next_arg(args, &mut i, "--page requires a 1-based page number")?;
                 page = Some(
                     v.parse::<u32>()
                         .map_err(|_| format!("invalid --page '{v}'"))?,
                 );
             }
             "--max-pages" => {
-                i += 1;
-                let v = args.get(i).ok_or("--max-pages requires a count")?;
+                let v = next_arg(args, &mut i, "--max-pages requires a count")?;
                 max_pages = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --max-pages '{v}'"))?;
             }
-            "--password" => {
-                i += 1;
-                password = Some(args.get(i).ok_or("--password requires a value")?);
-            }
+            "--password" => password = Some(next_arg(args, &mut i, "--password requires a value")?),
             "--format" => {
-                i += 1;
-                let v = args.get(i).ok_or("--format requires svg or html")?;
-                match v.as_str() {
+                let v = next_arg(args, &mut i, "--format requires svg or html")?;
+                match v {
                     "svg" => format = "svg",
                     "html" => format = "html",
                     other => {
@@ -212,10 +210,7 @@ fn cmd_render(args: &[String]) -> Result<ExitCode, String> {
                     }
                 }
             }
-            "--out" => {
-                i += 1;
-                out_path = Some(args.get(i).ok_or("--out requires a file path")?);
-            }
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out requires a file path")?),
             a if !a.starts_with('-') && input.is_none() => input = Some(a),
             other => return Err(format!("unexpected argument '{other}'")),
         }
@@ -309,10 +304,7 @@ fn cmd_disarm(args: &[String]) -> Result<ExitCode, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--out" => {
-                i += 1;
-                out_path = Some(args.get(i).ok_or("--out requires a file path")?);
-            }
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out requires a file path")?),
             "--strict" => strict = true,
             "--json" => json = true,
             a if !a.starts_with('-') && input.is_none() => input = Some(a),
@@ -346,7 +338,7 @@ fn cmd_disarm(args: &[String]) -> Result<ExitCode, String> {
 
 fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
     let mut input: Option<&str> = None;
-    let mut trust_anchor_paths: Vec<String> = Vec::new();
+    let mut trust_anchor_paths: Vec<&str> = Vec::new();
     let mut jp_public_preset = false;
     let mut verification_time: Option<u64> = None;
     let mut json = false;
@@ -355,16 +347,19 @@ fn cmd_verify(args: &[String]) -> Result<ExitCode, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--trust-anchor" => {
-                i += 1;
-                let p = args.get(i).ok_or("--trust-anchor requires a file path")?;
-                trust_anchor_paths.push(p.clone());
+                trust_anchor_paths.push(next_arg(
+                    args,
+                    &mut i,
+                    "--trust-anchor requires a file path",
+                )?);
             }
             "--jp-public-preset" => jp_public_preset = true,
             "--verification-time" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--verification-time requires UTC unix seconds")?;
+                let v = next_arg(
+                    args,
+                    &mut i,
+                    "--verification-time requires UTC unix seconds",
+                )?;
                 verification_time = Some(
                     v.parse::<u64>()
                         .map_err(|_| format!("invalid --verification-time '{v}'"))?,
@@ -433,37 +428,28 @@ fn cmd_embed(args: &[String]) -> Result<ExitCode, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--out" => {
-                i += 1;
-                out_path = Some(args.get(i).ok_or("--out requires a file path")?);
-            }
+            "--out" => out_path = Some(next_arg(args, &mut i, "--out requires a file path")?),
             "--attach" => {
-                i += 1;
-                attach_path = Some(args.get(i).ok_or("--attach requires a file path")?);
+                attach_path = Some(next_arg(args, &mut i, "--attach requires a file path")?);
             }
             "--name" => {
-                i += 1;
-                attach_name = Some(args.get(i).ok_or("--name requires a filename")?.clone());
+                attach_name =
+                    Some(next_arg(args, &mut i, "--name requires a filename")?.to_owned());
             }
             "--mime" => {
-                i += 1;
-                attach_mime = Some(args.get(i).ok_or("--mime requires a MIME type")?.clone());
+                attach_mime =
+                    Some(next_arg(args, &mut i, "--mime requires a MIME type")?.to_owned());
             }
             "--desc" => {
-                i += 1;
-                attach_desc = Some(args.get(i).ok_or("--desc requires text")?.clone());
+                attach_desc = Some(next_arg(args, &mut i, "--desc requires text")?.to_owned());
             }
             "--relationship" => {
-                i += 1;
-                let v = args.get(i).ok_or("--relationship requires a value")?;
+                let v = next_arg(args, &mut i, "--relationship requires a value")?;
                 relationship = PdfAfRelationship::parse(v).ok_or_else(|| {
                     format!("invalid --relationship '{v}' (use alternative|data|source|supplement|unspecified)")
                 })?;
             }
-            "--xmp" => {
-                i += 1;
-                xmp_path = Some(args.get(i).ok_or("--xmp requires an XML file path")?);
-            }
+            "--xmp" => xmp_path = Some(next_arg(args, &mut i, "--xmp requires an XML file path")?),
             a if !a.starts_with('-') && input.is_none() => input = Some(a),
             other => return Err(format!("unexpected argument '{other}'")),
         }
@@ -485,9 +471,10 @@ fn cmd_embed(args: &[String]) -> Result<ExitCode, String> {
                 .to_owned()
         });
         let mime = attach_mime.unwrap_or_else(|| {
-            if filename.to_ascii_lowercase().ends_with(".xml") {
+            let lower = filename.to_ascii_lowercase();
+            if lower.ends_with(".xml") {
                 "application/xml".to_owned()
-            } else if filename.to_ascii_lowercase().ends_with(".json") {
+            } else if lower.ends_with(".json") {
                 "application/json".to_owned()
             } else {
                 "application/octet-stream".to_owned()
@@ -527,15 +514,11 @@ fn parse_pem_or_der_certs(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             let Some(end_tag) = block.find("-----END ") else {
                 return Err("unterminated PEM block in trust anchor file".into());
             };
-            let after_end_tag = &block[end_tag..];
-            let Some(end_nl) = after_end_tag.find("-----") else {
+            let after_end_prefix = &block[end_tag + 9..];
+            let Some(end_close) = after_end_prefix.find("-----") else {
                 return Err("malformed PEM footer in trust anchor file".into());
             };
-            let after_first = &after_end_tag[end_nl + 5..];
-            let Some(end_close) = after_first.find("-----") else {
-                return Err("malformed PEM footer in trust anchor file".into());
-            };
-            let total_len = end_tag + end_nl + 5 + end_close + 5;
+            let total_len = end_tag + 9 + end_close + 5;
             let pem_slice = &block[..total_len];
             let (_, der) = pem_rfc7468::decode_vec(pem_slice.as_bytes())
                 .map_err(|e| format!("invalid PEM certificate: {e}"))?;

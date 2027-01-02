@@ -18,7 +18,6 @@ const MAX_GLYPH_COUNT: usize = 65_536;
 /// Parsed CFF 1.0 or OpenType CFF2 font capable of rendering glyphs by CID or GID to SVG path data.
 #[derive(Debug)]
 pub(crate) struct CffFont<'a> {
-    data: &'a [u8],
     is_cid: bool,
     is_cff2: bool,
     font_matrix: [f64; 6],
@@ -521,7 +520,6 @@ impl<'a> CffFont<'a> {
             .unwrap_or_default();
 
         Some(Self {
-            data,
             is_cid,
             is_cff2: false,
             font_matrix,
@@ -641,7 +639,6 @@ impl<'a> CffFont<'a> {
         }
 
         Some(Self {
-            data,
             is_cid: false,
             is_cff2: true,
             font_matrix,
@@ -660,24 +657,15 @@ impl<'a> CffFont<'a> {
         self.is_cid
     }
 
-    /// Look up GID for a CID (or direct GID when `identity_gid` is true or non-CID).
-    pub(crate) fn resolve_gid(&self, code: u16, identity_gid: bool) -> Option<usize> {
-        if self.is_cid {
-            if !identity_gid && let Some(&gid) = self.cid_to_gid.get(&code) {
-                return Some(gid);
-            }
-            if let Some(&gid) = self.cid_to_gid.get(&code) {
-                return Some(gid);
-            }
-            let gid = usize::from(code);
-            if gid < self.charstrings.count {
-                return Some(gid);
-            }
-            None
-        } else {
-            let gid = usize::from(code);
-            (gid < self.charstrings.count).then_some(gid)
+    /// Look up GID for a CID (checking the CFF charset mapping first, then falling back to direct GID).
+    pub(crate) fn resolve_gid(&self, code: u16) -> Option<usize> {
+        if self.is_cid
+            && let Some(&gid) = self.cid_to_gid.get(&code)
+        {
+            return Some(gid);
         }
+        let gid = usize::from(code);
+        (gid < self.charstrings.count).then_some(gid)
     }
 
     /// Render glyph `gid` to an SVG path normalized to 1000-unit em coordinates (Y-up).
@@ -717,7 +705,6 @@ impl<'a> CffFont<'a> {
         if vm.path_open {
             vm.path.push('Z');
         }
-        let _ = self.data.len();
         let hmtx_w = self.hmtx_widths.get(gid).copied().or_else(|| {
             if self.is_cff2 {
                 self.hmtx_widths.last().copied()
@@ -1093,17 +1080,22 @@ impl<'a> Type2Vm<'a> {
                 }
                 // rlineto
                 5 => {
-                    let args = std::mem::take(&mut self.stack);
-                    for pair in args.as_chunks::<2>().0 {
-                        self.line_rel(pair[0], pair[1]);
+                    let n = self.stack.len();
+                    let mut k = 0usize;
+                    while k + 2 <= n {
+                        let (dx, dy) = (self.stack[k], self.stack[k + 1]);
+                        self.line_rel(dx, dy);
+                        k += 2;
                     }
+                    self.stack.clear();
                     i += 1;
                 }
-                // hlineto
-                6 => {
-                    let args = std::mem::take(&mut self.stack);
-                    let mut horiz = true;
-                    for &d in &args {
+                // hlineto / vlineto
+                6 | 7 => {
+                    let n = self.stack.len();
+                    let mut horiz = b0 == 6;
+                    for k in 0..n {
+                        let d = self.stack[k];
                         if horiz {
                             self.line_rel(d, 0.0);
                         } else {
@@ -1111,38 +1103,40 @@ impl<'a> Type2Vm<'a> {
                         }
                         horiz = !horiz;
                     }
-                    i += 1;
-                }
-                // vlineto
-                7 => {
-                    let args = std::mem::take(&mut self.stack);
-                    let mut vert = true;
-                    for &d in &args {
-                        if vert {
-                            self.line_rel(0.0, d);
-                        } else {
-                            self.line_rel(d, 0.0);
-                        }
-                        vert = !vert;
-                    }
+                    self.stack.clear();
                     i += 1;
                 }
                 // rrcurveto
                 8 => {
-                    let args = std::mem::take(&mut self.stack);
-                    for c in args.as_chunks::<6>().0 {
-                        self.curve_rel(c[0], c[1], c[2], c[3], c[4], c[5]);
+                    let n = self.stack.len();
+                    let mut k = 0usize;
+                    while k + 6 <= n {
+                        let (a, b, c, d, e, f) = (
+                            self.stack[k],
+                            self.stack[k + 1],
+                            self.stack[k + 2],
+                            self.stack[k + 3],
+                            self.stack[k + 4],
+                            self.stack[k + 5],
+                        );
+                        self.curve_rel(a, b, c, d, e, f);
+                        k += 6;
                     }
+                    self.stack.clear();
                     i += 1;
                 }
-                // callsubr
-                10 => {
+                // callsubr / callgsubr
+                10 | 29 => {
                     i += 1;
+                    let subrs = if b0 == 10 {
+                        self.local_subrs
+                    } else {
+                        self.global_subrs
+                    };
                     if let Some(raw) = self.stack.pop()
-                        && let Some(idx) =
-                            (raw as i32).checked_add(subr_bias(self.local_subrs.count))
+                        && let Some(idx) = (raw as i32).checked_add(subr_bias(subrs.count))
                         && let Ok(u_idx) = usize::try_from(idx)
-                        && let Some(sub) = self.local_subrs.get(u_idx)
+                        && let Some(sub) = subrs.get(u_idx)
                     {
                         self.exec(sub, depth + 1);
                     }
@@ -1214,75 +1208,79 @@ impl<'a> Type2Vm<'a> {
                 }
                 // rcurveline
                 24 => {
-                    let args = std::mem::take(&mut self.stack);
-                    if args.len() >= 8 {
-                        let curve_len = args.len() - 2;
-                        for c in args[..curve_len].as_chunks::<6>().0 {
-                            self.curve_rel(c[0], c[1], c[2], c[3], c[4], c[5]);
+                    let n = self.stack.len();
+                    if n >= 8 {
+                        let curve_len = n - 2;
+                        let mut k = 0usize;
+                        while k + 6 <= curve_len {
+                            let (a, b, c, d, e, f) = (
+                                self.stack[k],
+                                self.stack[k + 1],
+                                self.stack[k + 2],
+                                self.stack[k + 3],
+                                self.stack[k + 4],
+                                self.stack[k + 5],
+                            );
+                            self.curve_rel(a, b, c, d, e, f);
+                            k += 6;
                         }
-                        self.line_rel(args[args.len() - 2], args[args.len() - 1]);
+                        let (dx, dy) = (self.stack[n - 2], self.stack[n - 1]);
+                        self.line_rel(dx, dy);
                     }
+                    self.stack.clear();
                     i += 1;
                 }
                 // rlinecurve
                 25 => {
-                    let args = std::mem::take(&mut self.stack);
-                    if args.len() >= 8 {
-                        let line_len = args.len() - 6;
-                        for p in args[..line_len].as_chunks::<2>().0 {
-                            self.line_rel(p[0], p[1]);
+                    let n = self.stack.len();
+                    if n >= 8 {
+                        let line_len = n - 6;
+                        let mut k = 0usize;
+                        while k + 2 <= line_len {
+                            let (dx, dy) = (self.stack[k], self.stack[k + 1]);
+                            self.line_rel(dx, dy);
+                            k += 2;
                         }
-                        let c = &args[line_len..];
-                        self.curve_rel(c[0], c[1], c[2], c[3], c[4], c[5]);
+                        let (a, b, c, d, e, f) = (
+                            self.stack[line_len],
+                            self.stack[line_len + 1],
+                            self.stack[line_len + 2],
+                            self.stack[line_len + 3],
+                            self.stack[line_len + 4],
+                            self.stack[line_len + 5],
+                        );
+                        self.curve_rel(a, b, c, d, e, f);
                     }
+                    self.stack.clear();
                     i += 1;
                 }
-                // vvcurveto
-                26 => {
-                    let args = std::mem::take(&mut self.stack);
+                // vvcurveto / hhcurveto
+                26 | 27 => {
+                    let n = self.stack.len();
+                    let is_vv = b0 == 26;
                     let mut idx = 0usize;
-                    let mut dx1 = if args.len() % 4 == 1 {
+                    let mut first_off = if n % 4 == 1 {
                         idx = 1;
-                        args[0]
+                        self.stack[0]
                     } else {
                         0.0
                     };
-                    while idx + 4 <= args.len() {
-                        self.curve_rel(
-                            dx1,
-                            args[idx],
-                            args[idx + 1],
-                            args[idx + 2],
-                            0.0,
-                            args[idx + 3],
+                    while idx + 4 <= n {
+                        let (v0, v1, v2, v3) = (
+                            self.stack[idx],
+                            self.stack[idx + 1],
+                            self.stack[idx + 2],
+                            self.stack[idx + 3],
                         );
-                        dx1 = 0.0;
+                        if is_vv {
+                            self.curve_rel(first_off, v0, v1, v2, 0.0, v3);
+                        } else {
+                            self.curve_rel(v0, first_off, v1, v2, v3, 0.0);
+                        }
+                        first_off = 0.0;
                         idx += 4;
                     }
-                    i += 1;
-                }
-                // hhcurveto
-                27 => {
-                    let args = std::mem::take(&mut self.stack);
-                    let mut idx = 0usize;
-                    let mut dy1 = if args.len() % 4 == 1 {
-                        idx = 1;
-                        args[0]
-                    } else {
-                        0.0
-                    };
-                    while idx + 4 <= args.len() {
-                        self.curve_rel(
-                            args[idx],
-                            dy1,
-                            args[idx + 1],
-                            args[idx + 2],
-                            args[idx + 3],
-                            0.0,
-                        );
-                        dy1 = 0.0;
-                        idx += 4;
-                    }
+                    self.stack.clear();
                     i += 1;
                 }
                 // shortint (16-bit signed)
@@ -1294,80 +1292,29 @@ impl<'a> Type2Vm<'a> {
                         return;
                     }
                 }
-                // callgsubr
-                29 => {
-                    i += 1;
-                    if let Some(raw) = self.stack.pop()
-                        && let Some(idx) =
-                            (raw as i32).checked_add(subr_bias(self.global_subrs.count))
-                        && let Ok(u_idx) = usize::try_from(idx)
-                        && let Some(sub) = self.global_subrs.get(u_idx)
-                    {
-                        self.exec(sub, depth + 1);
-                    }
-                }
-                // vhcurveto
-                30 => {
-                    let args = std::mem::take(&mut self.stack);
+                // vhcurveto / hvcurveto
+                30 | 31 => {
+                    let n = self.stack.len();
                     let mut idx = 0usize;
-                    let mut vertical_start = true;
-                    while idx + 4 <= args.len() {
-                        let rem = args.len() - idx;
-                        let extra = if rem == 5 { args[idx + 4] } else { 0.0 };
-                        if vertical_start {
-                            self.curve_rel(
-                                0.0,
-                                args[idx],
-                                args[idx + 1],
-                                args[idx + 2],
-                                args[idx + 3],
-                                extra,
-                            );
+                    let mut vertical = b0 == 30;
+                    while idx + 4 <= n {
+                        let rem = n - idx;
+                        let extra = if rem == 5 { self.stack[idx + 4] } else { 0.0 };
+                        let (v0, v1, v2, v3) = (
+                            self.stack[idx],
+                            self.stack[idx + 1],
+                            self.stack[idx + 2],
+                            self.stack[idx + 3],
+                        );
+                        if vertical {
+                            self.curve_rel(0.0, v0, v1, v2, v3, extra);
                         } else {
-                            self.curve_rel(
-                                args[idx],
-                                0.0,
-                                args[idx + 1],
-                                args[idx + 2],
-                                extra,
-                                args[idx + 3],
-                            );
+                            self.curve_rel(v0, 0.0, v1, v2, extra, v3);
                         }
                         idx += if rem == 5 { 5 } else { 4 };
-                        vertical_start = !vertical_start;
+                        vertical = !vertical;
                     }
-                    i += 1;
-                }
-                // hvcurveto
-                31 => {
-                    let args = std::mem::take(&mut self.stack);
-                    let mut idx = 0usize;
-                    let mut horiz_start = true;
-                    while idx + 4 <= args.len() {
-                        let rem = args.len() - idx;
-                        let extra = if rem == 5 { args[idx + 4] } else { 0.0 };
-                        if horiz_start {
-                            self.curve_rel(
-                                args[idx],
-                                0.0,
-                                args[idx + 1],
-                                args[idx + 2],
-                                extra,
-                                args[idx + 3],
-                            );
-                        } else {
-                            self.curve_rel(
-                                0.0,
-                                args[idx],
-                                args[idx + 1],
-                                args[idx + 2],
-                                args[idx + 3],
-                                extra,
-                            );
-                        }
-                        idx += if rem == 5 { 5 } else { 4 };
-                        horiz_start = !horiz_start;
-                    }
+                    self.stack.clear();
                     i += 1;
                 }
                 // 1-byte integer
@@ -1416,43 +1363,94 @@ impl<'a> Type2Vm<'a> {
         match b1 {
             // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6
             34 => {
-                let a = std::mem::take(&mut self.stack);
-                if a.len() >= 7 {
-                    self.curve_rel(a[0], 0.0, a[1], a[2], a[3], 0.0);
-                    self.curve_rel(a[4], 0.0, a[5], -a[2], a[6], 0.0);
+                if self.stack.len() >= 7 {
+                    let (a0, a1, a2, a3, a4, a5, a6) = (
+                        self.stack[0],
+                        self.stack[1],
+                        self.stack[2],
+                        self.stack[3],
+                        self.stack[4],
+                        self.stack[5],
+                        self.stack[6],
+                    );
+                    self.curve_rel(a0, 0.0, a1, a2, a3, 0.0);
+                    self.curve_rel(a4, 0.0, a5, -a2, a6, 0.0);
                 }
+                self.stack.clear();
             }
             // flex: dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 dx6 dy6 fd
             35 => {
-                let a = std::mem::take(&mut self.stack);
-                if a.len() >= 12 {
-                    self.curve_rel(a[0], a[1], a[2], a[3], a[4], a[5]);
-                    self.curve_rel(a[6], a[7], a[8], a[9], a[10], a[11]);
+                if self.stack.len() >= 12 {
+                    let (a0, a1, a2, a3, a4, a5) = (
+                        self.stack[0],
+                        self.stack[1],
+                        self.stack[2],
+                        self.stack[3],
+                        self.stack[4],
+                        self.stack[5],
+                    );
+                    let (a6, a7, a8, a9, a10, a11) = (
+                        self.stack[6],
+                        self.stack[7],
+                        self.stack[8],
+                        self.stack[9],
+                        self.stack[10],
+                        self.stack[11],
+                    );
+                    self.curve_rel(a0, a1, a2, a3, a4, a5);
+                    self.curve_rel(a6, a7, a8, a9, a10, a11);
                 }
+                self.stack.clear();
             }
             // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6
             36 => {
-                let a = std::mem::take(&mut self.stack);
-                if a.len() >= 9 {
-                    let dy6 = -(a[1] + a[3] + a[7]);
-                    self.curve_rel(a[0], a[1], a[2], a[3], a[4], 0.0);
-                    self.curve_rel(a[5], 0.0, a[6], a[7], a[8], dy6);
+                if self.stack.len() >= 9 {
+                    let (a0, a1, a2, a3, a4, a5, a6, a7, a8) = (
+                        self.stack[0],
+                        self.stack[1],
+                        self.stack[2],
+                        self.stack[3],
+                        self.stack[4],
+                        self.stack[5],
+                        self.stack[6],
+                        self.stack[7],
+                        self.stack[8],
+                    );
+                    let dy6 = -(a1 + a3 + a7);
+                    self.curve_rel(a0, a1, a2, a3, a4, 0.0);
+                    self.curve_rel(a5, 0.0, a6, a7, a8, dy6);
                 }
+                self.stack.clear();
             }
             // flex1: dx1 dy1 dx2 dy2 dx3 dy3 dx4 dy4 dx5 dy5 d6
             37 => {
-                let a = std::mem::take(&mut self.stack);
-                if a.len() >= 11 {
-                    let sum_x = a[0] + a[2] + a[4] + a[6] + a[8];
-                    let sum_y = a[1] + a[3] + a[5] + a[7] + a[9];
+                if self.stack.len() >= 11 {
+                    let (a0, a1, a2, a3, a4, a5) = (
+                        self.stack[0],
+                        self.stack[1],
+                        self.stack[2],
+                        self.stack[3],
+                        self.stack[4],
+                        self.stack[5],
+                    );
+                    let (a6, a7, a8, a9, a10) = (
+                        self.stack[6],
+                        self.stack[7],
+                        self.stack[8],
+                        self.stack[9],
+                        self.stack[10],
+                    );
+                    let sum_x = a0 + a2 + a4 + a6 + a8;
+                    let sum_y = a1 + a3 + a5 + a7 + a9;
                     let (dx6, dy6) = if sum_x.abs() > sum_y.abs() {
-                        (a[10], -sum_y)
+                        (a10, -sum_y)
                     } else {
-                        (-sum_x, a[10])
+                        (-sum_x, a10)
                     };
-                    self.curve_rel(a[0], a[1], a[2], a[3], a[4], a[5]);
-                    self.curve_rel(a[6], a[7], a[8], a[9], dx6, dy6);
+                    self.curve_rel(a0, a1, a2, a3, a4, a5);
+                    self.curve_rel(a6, a7, a8, a9, dx6, dy6);
                 }
+                self.stack.clear();
             }
             // Arithmetic / logical / storage
             9 => {

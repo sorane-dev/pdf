@@ -1086,7 +1086,6 @@ dependencies = [
  "der",
  "hayro-jbig2",
  "hayro-jpeg2000",
- "hex",
  "js-sys",
  "lopdf",
  "miniz_oxide",
@@ -1094,7 +1093,6 @@ dependencies = [
  "pem-rfc7468",
  "serde",
  "serde_json",
- "sha2",
  "sorane-trust",
  "wasm-bindgen",
 ]

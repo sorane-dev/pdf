@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, StringFormat};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use sorane_trust::{
     SignatureCheck, SignatureValidation, SignerTrust,
@@ -21,12 +20,17 @@ use sorane_trust::{
 
 use crate::{
     PdfError,
-    util::{is_pdf_whitespace, load_pdf_mem_bounded},
+    incremental::find_footer_startxref,
+    util::{
+        DEFAULT_MAX_PDF_BYTES, DEFAULT_MAX_PDF_STREAM_BYTES, decode_pdf_text_string_lossy,
+        format_pdf_date as format_pdf_date_shared, hex_nibble, is_pdf_whitespace,
+        load_pdf_mem_bounded, parse_byte_range,
+    },
 };
 
 /// Maximum PDF input size for signature verification.
-pub const MAX_PDF_SIGNATURE_INPUT_BYTES: usize = 32 * 1024 * 1024;
-const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PDF_SIGNATURE_INPUT_BYTES: usize = DEFAULT_MAX_PDF_BYTES;
+const MAX_PDF_STREAM_BYTES: usize = DEFAULT_MAX_PDF_STREAM_BYTES;
 const MAX_FIELDS: usize = 4096;
 const MAX_PAGES: usize = 4096;
 const MAX_SIGNATURES: usize = 16;
@@ -224,7 +228,7 @@ fn load_pdf(bytes: &[u8]) -> Result<Document, String> {
         .windows(5)
         .position(|w| w == b"%PDF-")
         .ok_or_else(|| "missing %PDF- header".to_owned())?;
-    let xref_offset = footer_xref(bytes)
+    let xref_offset = find_footer_startxref(bytes, 1024)
         .ok_or_else(|| "missing or malformed PDF startxref/%%EOF footer".to_owned())?;
 
     let doc = load_pdf_mem_bounded(bytes, None, MAX_PDF_STREAM_BYTES)
@@ -240,63 +244,6 @@ fn load_pdf(bytes: &[u8]) -> Result<Document, String> {
         return Err("PDF startxref offset does not match parsed cross-reference table".to_owned());
     }
     Ok(doc)
-}
-
-fn footer_xref(bytes: &[u8]) -> Option<usize> {
-    let tail_start = bytes.len().saturating_sub(1024);
-    let tail = &bytes[tail_start..];
-    let eof_pos = tail.windows(5).rposition(|w| w == b"%%EOF")?;
-    let after_eof = &tail[eof_pos + 5..];
-    if after_eof
-        .iter()
-        .any(|&b| !is_pdf_whitespace(b) && b != b'%' && b != b'\x00')
-    {
-        return None;
-    }
-    let before_eof = &tail[..eof_pos];
-    let before_eof_trimmed = trim_pdf_whitespace_end(before_eof);
-    if !before_eof[before_eof_trimmed.len()..]
-        .iter()
-        .any(|&b| matches!(b, b'\r' | b'\n'))
-    {
-        return None;
-    }
-    let separator = before_eof_trimmed
-        .iter()
-        .rposition(|&b| is_pdf_whitespace(b))?;
-    let (start, offset) = before_eof_trimmed.split_at(separator);
-    let before_keyword = trim_pdf_whitespace_end(start).strip_suffix(b"startxref")?;
-    if !before_keyword.is_empty() && !before_keyword.last().is_some_and(|&b| is_pdf_whitespace(b)) {
-        return None;
-    }
-    let offset = trim_pdf_whitespace(offset);
-    if offset.is_empty() || !offset.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let offset = std::str::from_utf8(offset).ok()?.parse().ok()?;
-    (offset < bytes.len()).then_some(offset)
-}
-
-fn trim_pdf_whitespace_end(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&last, rest)) = bytes.split_last() {
-        if is_pdf_whitespace(last) {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-fn trim_pdf_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if is_pdf_whitespace(first) {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    trim_pdf_whitespace_end(bytes)
 }
 
 fn record_signature_value(
@@ -479,7 +426,7 @@ fn verify_signature(
         doc_mdp_permission: extract_doc_mdp_permission(doc, dict),
         post_signature_update: None,
     };
-    let Some([0, gap_start, gap_end, tail]) = byte_range(doc, dict) else {
+    let Some([0, gap_start, gap_end, tail]) = parse_byte_range(doc, dict) else {
         return report;
     };
     report.byte_range = Some([0, gap_start, gap_end, tail]);
@@ -540,23 +487,6 @@ fn verify_signature(
     report
 }
 
-fn byte_range(doc: &Document, dict: &Dictionary) -> Option<[usize; 4]> {
-    let range = dict.get_deref(b"ByteRange", doc).ok()?.as_array().ok()?;
-    let [start, first, second, last] = range.as_slice() else {
-        return None;
-    };
-    let number = |value: &Object| {
-        let resolved = doc.dereference(value).ok()?.1;
-        usize::try_from(resolved.as_i64().ok()?).ok()
-    };
-    Some([
-        number(start)?,
-        number(first)?,
-        number(second)?,
-        number(last)?,
-    ])
-}
-
 #[allow(clippy::too_many_arguments)]
 fn bind_contents(
     full_bytes: &[u8],
@@ -600,13 +530,8 @@ fn bind_contents(
             let Some((first_index, first)) = digits.next() else {
                 return false;
             };
-            let mut filtered: Vec<_> = std::iter::once(first)
-                .chain(digits.map(|(_, digit)| digit))
-                .collect();
-            if filtered.len() % 2 == 1 {
-                filtered.push(b'0');
-            }
-            if hex::decode(&filtered).ok().as_deref() != Some(contents) {
+            let mut rest = digits.map(|(_, digit)| digit);
+            if !hex_stream_matches(first, &mut rest, contents) {
                 return false;
             }
             let new_digit = if first == b'0' { b'1' } else { b'0' };
@@ -788,6 +713,26 @@ fn find_mutable_literal_byte(raw: &[u8], decoded: &[u8]) -> Option<(usize, usize
     None
 }
 
+fn hex_stream_matches(first: u8, rest: &mut impl Iterator<Item = u8>, expected: &[u8]) -> bool {
+    let mut iter = std::iter::once(first).chain(rest);
+    for &exp in expected {
+        let Some(hi) = iter.next().and_then(hex_nibble) else {
+            return false;
+        };
+        let lo = match iter.next() {
+            Some(b) => match hex_nibble(b) {
+                Some(v) => v,
+                None => return false,
+            },
+            None => 0,
+        };
+        if ((hi << 4) | lo) != exp {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
 fn check_detached(
     contents: &[u8],
     signed: &[&[u8]],
@@ -845,7 +790,7 @@ fn verify_cms_for_content(
             "PAdES signer has no signed certificate binding",
         ));
     }
-    report.matching_certificate_sha256 = Some(hex::encode(Sha256::digest(&verified.certificate)));
+    report.matching_certificate_sha256 = Some(sorane_trust::sha256_hex(&verified.certificate));
     if let Some(attrs) = &signer.unsigned_attrs {
         let tokens = cms::attribute_values(attrs, SIGNATURE_TIMESTAMP);
         let mut best: Option<TimestampEvidence> = None;
@@ -1004,33 +949,57 @@ fn read_dss_stream(doc: &Document, item: &Object, max_len: usize) -> Option<Vec<
     (!bytes.is_empty() && bytes.len() <= max_len).then_some(bytes)
 }
 
-fn collect_dss_array(
-    doc: &Document,
-    dict: &Dictionary,
-    key: &[u8],
-    max_item_len: usize,
-    target: &mut Vec<Vec<u8>>,
-    count: &mut usize,
-    total_bytes: &mut usize,
-) {
-    let Ok(items) = dict.get_deref(key, doc).and_then(Object::as_array) else {
-        return;
-    };
-    for item in items.iter().take(MAX_TRUST_INPUTS_PER_TYPE * 2) {
-        let Some(bytes) = read_dss_stream(doc, item, max_item_len) else {
-            continue;
+struct DssBucket<'a> {
+    target: &'a mut Vec<Vec<u8>>,
+    count: &'a mut usize,
+    seen_ids: BTreeSet<ObjectId>,
+    seen_hashes: BTreeSet<String>,
+}
+
+impl<'a> DssBucket<'a> {
+    fn new(target: &'a mut Vec<Vec<u8>>, count: &'a mut usize) -> Self {
+        Self {
+            target,
+            count,
+            seen_ids: BTreeSet::new(),
+            seen_hashes: BTreeSet::new(),
+        }
+    }
+
+    fn collect(
+        &mut self,
+        doc: &Document,
+        dict: &Dictionary,
+        key: &[u8],
+        max_item_len: usize,
+        total_bytes: &mut usize,
+    ) {
+        let Ok(items) = dict.get_deref(key, doc).and_then(Object::as_array) else {
+            return;
         };
-        if target.iter().any(|existing| existing == &bytes) {
-            continue;
+        for item in items.iter().take(MAX_TRUST_INPUTS_PER_TYPE * 2) {
+            if self.target.len() >= MAX_TRUST_INPUTS_PER_TYPE {
+                break;
+            }
+            if let Ok(id) = item.as_reference()
+                && !self.seen_ids.insert(id)
+            {
+                continue;
+            }
+            let Some(bytes) = read_dss_stream(doc, item, max_item_len) else {
+                continue;
+            };
+            let digest = sorane_trust::sha256_hex(&bytes);
+            if !self.seen_hashes.insert(digest) {
+                continue;
+            }
+            if total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_TRUST_INPUT_BYTES {
+                continue;
+            }
+            *self.count += 1;
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            self.target.push(bytes);
         }
-        *count += 1;
-        if target.len() >= MAX_TRUST_INPUTS_PER_TYPE
-            || total_bytes.saturating_add(bytes.len()) > MAX_TOTAL_TRUST_INPUT_BYTES
-        {
-            continue;
-        }
-        *total_bytes = total_bytes.saturating_add(bytes.len());
-        target.push(bytes);
     }
 }
 
@@ -1043,64 +1012,51 @@ fn extract_pdf_dss(doc: &Document) -> PdfDssEvidence {
         return out;
     };
     let mut total_bytes = 0usize;
-    collect_dss_array(
-        doc,
-        dss,
-        b"Certs",
-        MAX_CERTIFICATE_BYTES,
-        &mut out.certs,
-        &mut out.certs_count,
-        &mut total_bytes,
-    );
-    collect_dss_array(
+    let mut certs = DssBucket::new(&mut out.certs, &mut out.certs_count);
+    let mut crls = DssBucket::new(&mut out.crls, &mut out.crls_count);
+    let mut ocsps = DssBucket::new(&mut out.ocsps, &mut out.ocsps_count);
+
+    certs.collect(doc, dss, b"Certs", MAX_CERTIFICATE_BYTES, &mut total_bytes);
+    crls.collect(
         doc,
         dss,
         b"CRLs",
         MAX_REVOCATION_EVIDENCE_BYTES,
-        &mut out.crls,
-        &mut out.crls_count,
         &mut total_bytes,
     );
-    collect_dss_array(
+    ocsps.collect(
         doc,
         dss,
         b"OCSPs",
         MAX_REVOCATION_EVIDENCE_BYTES,
-        &mut out.ocsps,
-        &mut out.ocsps_count,
         &mut total_bytes,
     );
+
     if let Ok(vri) = dss.get_deref(b"VRI", doc).and_then(Object::as_dict) {
         for (_, entry_obj) in vri.iter().take(MAX_DSS_VRI_ENTRIES) {
             if let Ok((_, resolved)) = doc.dereference(entry_obj)
                 && let Ok(entry_dict) = resolved.as_dict()
             {
                 out.vri_count += 1;
-                collect_dss_array(
+                certs.collect(
                     doc,
                     entry_dict,
                     b"Cert",
                     MAX_CERTIFICATE_BYTES,
-                    &mut out.certs,
-                    &mut out.certs_count,
                     &mut total_bytes,
                 );
-                collect_dss_array(
+                crls.collect(
                     doc,
                     entry_dict,
                     b"CRL",
                     MAX_REVOCATION_EVIDENCE_BYTES,
-                    &mut out.crls,
-                    &mut out.crls_count,
                     &mut total_bytes,
                 );
-                collect_dss_array(
+                ocsps.collect(
                     doc,
                     entry_dict,
                     b"OCSP",
                     MAX_REVOCATION_EVIDENCE_BYTES,
-                    &mut out.ocsps,
-                    &mut out.ocsps_count,
                     &mut total_bytes,
                 );
             }
@@ -1110,60 +1066,22 @@ fn extract_pdf_dss(doc: &Document) -> PdfDssEvidence {
 }
 
 fn pdf_dict_text(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
-    let Ok(Object::String(raw, _)) = dict.get_deref(key, doc) else {
+    let Ok(obj) = dict.get_deref(key, doc) else {
+        return None;
+    };
+    let Object::String(raw, _) = obj else {
         return None;
     };
     if raw.is_empty() || raw.len() > 2048 {
         return None;
     }
-    let decoded = if let Some(rest) = raw.strip_prefix(&[0xfe, 0xff]) {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_be_bytes(pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else if let Some(rest) = raw.strip_prefix(&[0xef, 0xbb, 0xbf]) {
-        String::from_utf8_lossy(rest).into_owned()
-    } else {
-        String::from_utf8_lossy(raw).into_owned()
-    };
+    let decoded = decode_pdf_text_string_lossy(obj)?;
     let trimmed = decoded.trim().trim_matches('\0');
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn format_pdf_date(raw: &str) -> String {
-    let body = raw.strip_prefix("D:").unwrap_or(raw);
-    let b = body.as_bytes();
-    if b.len() >= 14 && b[..14].iter().all(u8::is_ascii_digit) {
-        let date = format!(
-            "{}-{}-{} {}:{}:{}",
-            &body[0..4],
-            &body[4..6],
-            &body[6..8],
-            &body[8..10],
-            &body[10..12],
-            &body[12..14]
-        );
-        let tz = &body[14..];
-        if tz.is_empty() {
-            return date;
-        }
-        if tz == "Z" || tz == "Z00'00'" {
-            return format!("{date}Z");
-        }
-        if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() >= 3 {
-            let clean = tz.replace('\'', "");
-            let clean_bytes = clean.as_bytes();
-            if clean_bytes.len() >= 5 && clean_bytes[1..5].iter().all(u8::is_ascii_digit) {
-                return format!("{date}{}:{}", &clean[0..3], &clean[3..5]);
-            }
-            return format!("{date}{clean}");
-        }
-        return format!("{date} {tz}");
-    }
-    raw.to_owned()
+    format_pdf_date_shared(raw, false)
 }
 
 fn extract_doc_mdp_permission(doc: &Document, dict: &Dictionary) -> Option<u8> {
