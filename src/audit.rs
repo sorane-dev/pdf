@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use lopdf::{Dictionary, Document, LoadOptions, Object, ObjectId};
 use serde::{Deserialize, Serialize};
 
-use crate::util::{decode_pdf_text_string, looks_like_xml};
+use crate::util::{decode_pdf_text_string, detect_unsafe_xmp_construct, looks_like_xml};
 
 const MAX_PDF_AUDIT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PDF_STREAM_BYTES: usize = 16 * 1024 * 1024;
@@ -51,6 +51,8 @@ pub enum PdfFindingCode {
     PdfActiveAction,
     /// Dynamic PDF `/XFA` XML form stream.
     PdfXfaForm,
+    /// Unsafe XML/XXE/XInclude/encoding construct detected inside a PDF `/Metadata` (XMP) stream.
+    PdfUnsafeXmpMetadata,
     /// External PDF stream file specification (`/F`, `/FFilter`, or `/FDecodeParms`, ISO 32000-1 §7.3.8.2 Table 5).
     PdfExternalStream,
     /// External `/URI` link action inside a PDF.
@@ -73,6 +75,7 @@ impl PdfFindingCode {
             Self::InputSizeLimitExceeded
             | Self::PdfActiveAction
             | Self::PdfXfaForm
+            | Self::PdfUnsafeXmpMetadata
             | Self::PdfExternalStream
             | Self::PdfShadowUpdateRisk
             | Self::MalformedPdf => PdfAuditSeverity::High,
@@ -124,15 +127,17 @@ pub enum PdfXmlPayloadKind {
     Xfa,
     /// Embedded `.xml` file attachment (`/EF`).
     EmbeddedFile,
+    /// PDF `/Metadata` XMP XML packet stream.
+    XmpMetadata,
 }
 
-/// Decompressed XML payload extracted from `/XFA` or an embedded `.xml` file so downstream
-/// XML security auditors can inspect it without coupling `sorane-pdf` to an XML parser.
+/// Decompressed XML payload extracted from `/XFA`, `/Metadata` (XMP), or an embedded `.xml` file
+/// so downstream XML security auditors can inspect it without coupling `sorane-pdf` to an XML parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfXmlPayload {
-    /// Whether the payload originated from `/XFA` or an embedded file attachment.
+    /// Whether the payload originated from `/XFA`, `/Metadata` (XMP), or an embedded file attachment.
     pub kind: PdfXmlPayloadKind,
-    /// Display label prefix for downstream finding locations (e.g. `"pdf:/XFA"` or `"embedded:invoice.xml"`).
+    /// Display label prefix for downstream finding locations (e.g. `"pdf:/XFA"`, `"pdf:obj 5 0 R:/Metadata"`, or `"embedded:invoice.xml"`).
     pub location_prefix: String,
     /// Raw decompressed XML bytes.
     pub bytes: Vec<u8>,
@@ -283,10 +288,14 @@ pub fn audit_pdf_security_with_options(
     let mut js_hits = 0usize;
     let mut uri_hits = 0usize;
     let mut xfa_hits = 0usize;
+    let mut xmp_hits = 0usize;
+    let mut xmp_streams_scanned = 0usize;
     let mut external_stream_hits = 0usize;
     let mut nesting_limit_reported = false;
     let mut sig_byte_range_ends: Vec<usize> = Vec::new();
+    let mut seen_metadata_ids: BTreeSet<ObjectId> = BTreeSet::new();
     let mut nested_dicts: Vec<(&lopdf::Dictionary, bool)> = Vec::new();
+    let is_encrypted = doc.is_encrypted() || doc.trailer.has(b"Encrypt");
 
     for (&obj_id, obj) in doc.objects.iter().take(MAX_PDF_OBJECTS) {
         let loc = format!("obj {} {} R", obj_id.0, obj_id.1);
@@ -606,6 +615,69 @@ pub fn audit_pdf_security_with_options(
                     }
                 }
             }
+
+            // XMP /Metadata stream reference (ISO 32000-1 §14.3.2)
+            if let Ok(meta_obj) = dict.get(b"Metadata")
+                && xmp_streams_scanned < 64
+            {
+                match meta_obj {
+                    Object::Reference(meta_id) => {
+                        if seen_metadata_ids.insert(*meta_id)
+                            && let Ok(Object::Stream(stream)) = doc.get_object(*meta_id)
+                        {
+                            xmp_streams_scanned += 1;
+                            let meta_loc = format!("obj {} {} R:/Metadata", meta_id.0, meta_id.1);
+                            inspect_metadata_stream(
+                                stream,
+                                &meta_loc,
+                                is_encrypted,
+                                &mut xmp_hits,
+                                &mut findings,
+                                &mut xml_payloads,
+                                &mut total_xml_bytes,
+                            );
+                        }
+                    }
+                    Object::Stream(stream) => {
+                        xmp_streams_scanned += 1;
+                        let meta_loc = format!("{loc}:/Metadata");
+                        inspect_metadata_stream(
+                            stream,
+                            &meta_loc,
+                            is_encrypted,
+                            &mut xmp_hits,
+                            &mut findings,
+                            &mut xml_payloads,
+                            &mut total_xml_bytes,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Also catch orphaned /Type /Metadata stream objects not referenced by a /Metadata key
+        if xmp_streams_scanned < 64
+            && let Object::Stream(stream) = obj
+            && stream
+                .dict
+                .get_deref(b"Type", &doc)
+                .and_then(Object::as_name)
+                .ok()
+                == Some(b"Metadata")
+            && seen_metadata_ids.insert(obj_id)
+        {
+            xmp_streams_scanned += 1;
+            let meta_loc = format!("{loc}:/Metadata");
+            inspect_metadata_stream(
+                stream,
+                &meta_loc,
+                is_encrypted,
+                &mut xmp_hits,
+                &mut findings,
+                &mut xml_payloads,
+                &mut total_xml_bytes,
+            );
         }
     }
 
@@ -1662,6 +1734,61 @@ fn collect_xfa_payloads(
                 kind: PdfXmlPayloadKind::Xfa,
                 location_prefix: "pdf:/XFA".into(),
                 bytes: raw,
+            });
+        }
+    }
+}
+
+fn inspect_metadata_stream(
+    stream: &lopdf::Stream,
+    meta_loc: &str,
+    is_encrypted: bool,
+    xmp_hits: &mut usize,
+    findings: &mut Vec<PdfSecurityFinding>,
+    xml_payloads: &mut Vec<PdfXmlPayload>,
+    total_xml_bytes: &mut usize,
+) {
+    const MAX_XMP_STREAM_BYTES: usize = 2 * 1024 * 1024;
+    let raw_bytes = match stream.decompressed_content_with_limit(MAX_XMP_STREAM_BYTES) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            if !is_encrypted {
+                *xmp_hits += 1;
+                if *xmp_hits <= 8 && findings.len() < MAX_FINDINGS {
+                    findings.push(PdfSecurityFinding {
+                        code: PdfFindingCode::PdfUnsafeXmpMetadata,
+                        severity: PdfAuditSeverity::High,
+                        message: "PDF /Metadata XMP stream failed bounded decompression (potential decompression bomb or malformed stream).".into(),
+                        location: Some(meta_loc.to_owned()),
+                        snippet: None,
+                    });
+                }
+            }
+            return;
+        }
+    };
+
+    if let Some(reason) = detect_unsafe_xmp_construct(&raw_bytes) {
+        *xmp_hits += 1;
+        if *xmp_hits <= 8 && findings.len() < MAX_FINDINGS {
+            findings.push(PdfSecurityFinding {
+                code: PdfFindingCode::PdfUnsafeXmpMetadata,
+                severity: PdfAuditSeverity::High,
+                message: format!("Unsafe XML construct in PDF /Metadata stream: {reason}."),
+                location: Some(meta_loc.to_owned()),
+                snippet: None,
+            });
+        }
+    }
+
+    if !raw_bytes.is_empty() && xml_payloads.len() < 32 {
+        let remaining = MAX_TOTAL_XML_PAYLOAD_BYTES.saturating_sub(*total_xml_bytes);
+        if raw_bytes.len() <= remaining {
+            *total_xml_bytes = total_xml_bytes.saturating_add(raw_bytes.len());
+            xml_payloads.push(PdfXmlPayload {
+                kind: PdfXmlPayloadKind::XmpMetadata,
+                location_prefix: format!("pdf:{meta_loc}"),
+                bytes: raw_bytes,
             });
         }
     }

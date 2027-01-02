@@ -281,3 +281,103 @@ fn pdf_a3_associated_files_and_xmp_embed_roundtrip() {
             .any(|f| f.name == "manifest.json" && !f.is_xml)
     );
 }
+
+#[test]
+fn audit_and_disarm_handle_clean_and_hostile_xmp_metadata() {
+    use sorane_pdf::embed_pdf_xmp;
+
+    let base_pdf = build_sample_pdf(false);
+    let clean_xmp = br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/"><pdfaid:part>3</pdfaid:part><pdfaid:conformance>B</pdfaid:conformance></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>"#;
+    let clean_pdf = embed_pdf_xmp(&base_pdf, clean_xmp).expect("embed clean XMP");
+
+    let clean_audit = audit_pdf_security(&clean_pdf);
+    assert!(clean_audit.safe);
+    assert!(
+        !clean_audit
+            .findings
+            .iter()
+            .any(|f| f.code == PdfFindingCode::PdfUnsafeXmpMetadata)
+    );
+    let clean_xmp_payloads: Vec<_> = clean_audit
+        .xml_payloads
+        .iter()
+        .filter(|p| p.kind == PdfXmlPayloadKind::XmpMetadata)
+        .collect();
+    assert_eq!(clean_xmp_payloads.len(), 1);
+    assert!(
+        std::str::from_utf8(&clean_xmp_payloads[0].bytes)
+            .unwrap()
+            .contains("<pdfaid:part>3</pdfaid:part>")
+    );
+
+    let disarmed_clean =
+        disarm_pdf(&clean_pdf, &PdfDisarmOptions::standard()).expect("disarm clean XMP PDF");
+    assert!(disarmed_clean.report.output_safe);
+    let clean_after = inspect_pdf(&disarmed_clean.bytes).expect("inspect disarmed clean XMP PDF");
+    assert!(
+        clean_after
+            .xmp_metadata_xml
+            .as_deref()
+            .is_some_and(|s| s.contains("<pdfaid:part>3</pdfaid:part>")),
+        "benign PDF/A XMP metadata should be preserved by CDR"
+    );
+
+    let hostile_xmp_cases: &[(&str, &[u8])] = &[
+        (
+            "xxe_doctype",
+            br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><!DOCTYPE x [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]><x:xmpmeta xmlns:x="adobe:ns:meta/">&xxe;</x:xmpmeta><?xpacket end="w"?>"#,
+        ),
+        (
+            "charref_xinclude",
+            br#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:inc="&#x68;ttp://www.w3.org/2001/XInclude"><inc:include href="file:///etc/passwd"/></x:xmpmeta><?xpacket end="w"?>"#,
+        ),
+        (
+            "utf7_xmp",
+            b"+/v8 +ADw-!DOCTYPE x+AD4-+ADw-x:xmpmeta/+AD4-",
+        ),
+    ];
+
+    for &(label, payload) in hostile_xmp_cases {
+        let hostile_pdf = embed_pdf_xmp(&base_pdf, payload).expect("embed hostile XMP");
+        let audit = audit_pdf_security(&hostile_pdf);
+        assert!(!audit.safe, "hostile XMP case '{label}' must fail audit");
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|f| f.code == PdfFindingCode::PdfUnsafeXmpMetadata),
+            "hostile XMP case '{label}' must emit PdfUnsafeXmpMetadata"
+        );
+        assert!(
+            audit
+                .xml_payloads
+                .iter()
+                .any(|p| p.kind == PdfXmlPayloadKind::XmpMetadata),
+            "hostile XMP case '{label}' must extract XmpMetadata payload for downstream XML audit"
+        );
+
+        let disarmed = disarm_pdf(&hostile_pdf, &PdfDisarmOptions::standard())
+            .expect("disarm hostile XMP PDF");
+        assert!(
+            disarmed.report.output_safe,
+            "hostile XMP case '{label}' must be safe after CDR"
+        );
+        assert!(
+            disarmed
+                .report
+                .actions
+                .iter()
+                .any(|a| a.rule_id == "CDR-PDF-XMP"),
+            "hostile XMP case '{label}' must record CDR-PDF-XMP action"
+        );
+        assert!(
+            !disarmed
+                .report
+                .output_audit
+                .xml_payloads
+                .iter()
+                .any(|p| p.kind == PdfXmlPayloadKind::XmpMetadata),
+            "hostile XMP case '{label}' must not remain in output PDF"
+        );
+    }
+}
