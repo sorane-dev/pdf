@@ -8,7 +8,7 @@
 //! `/EmbeddedFiles`), re-serializes the PDF via `lopdf`, and emits a cryptographically bound
 //! [`PdfDisarmReport`] with before/after SHA-256 hashes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lopdf::{Document, LoadOptions, Object, ObjectId};
 use serde::{Deserialize, Serialize};
@@ -17,7 +17,7 @@ use sorane_trust::sha256_hex;
 use crate::{
     audit::{PdfSecurityAuditReport, audit_pdf_security, is_pdf_bytes},
     error::PdfError,
-    util::decode_pdf_text_string,
+    util::{decode_pdf_text_string, detect_unsafe_xmp_construct},
 };
 
 const MAX_PDF_DISARM_BYTES: usize = 32 * 1024 * 1024;
@@ -177,6 +177,9 @@ pub fn disarm_pdf(bytes: &[u8], options: &PdfDisarmOptions) -> Result<DisarmedPd
         })
         .collect();
 
+    let unsafe_metadata_ids = collect_unsafe_metadata_ids(&doc, &indirect_names);
+    let mut stripped_metadata_ids: BTreeSet<ObjectId> = BTreeSet::new();
+
     let strict = options.strict;
     let mut actions: Vec<PdfDisarmAction> = Vec::new();
     let mut stripped_count: usize = 0;
@@ -197,10 +200,25 @@ pub fn disarm_pdf(bytes: &[u8], options: &PdfDisarmOptions) -> Result<DisarmedPd
             &mut containers_seen,
             &indirect_names,
             &indirect_strings,
+            &unsafe_metadata_ids,
+            &mut stripped_metadata_ids,
             &mut actions,
             &mut stripped_count,
             &mut signature_present,
         )?;
+    }
+
+    for meta_id in &unsafe_metadata_ids {
+        doc.objects.remove(meta_id);
+        if !stripped_metadata_ids.contains(meta_id) {
+            stripped_count += 1;
+            actions.push(PdfDisarmAction {
+                kind: PdfDisarmActionKind::Stripped,
+                rule_id: "CDR-PDF-XMP".into(),
+                location: Some(format!("obj {} {} R", meta_id.0, meta_id.1)),
+                detail: "Stripped orphaned unsafe /Metadata XMP stream object".into(),
+            });
+        }
     }
 
     let mut out_bytes = Vec::with_capacity(bytes.len());
@@ -265,6 +283,81 @@ fn resolve_text(obj: &Object, indirect_strings: &BTreeMap<ObjectId, String>) -> 
     }
 }
 
+fn is_unsafe_metadata_stream(stream: &lopdf::Stream) -> bool {
+    const MAX_XMP_STREAM_BYTES: usize = 2 * 1024 * 1024;
+    match stream.decompressed_content_with_limit(MAX_XMP_STREAM_BYTES) {
+        Ok(raw) => detect_unsafe_xmp_construct(&raw).is_some(),
+        Err(_) => true,
+    }
+}
+
+fn collect_metadata_ref_ids(
+    obj: &Object,
+    depth: usize,
+    containers_seen: &mut usize,
+    out: &mut BTreeSet<ObjectId>,
+) {
+    if depth > MAX_DISARM_DEPTH || *containers_seen >= MAX_DISARM_CONTAINERS_PER_OBJ {
+        return;
+    }
+    match obj {
+        Object::Dictionary(d) => {
+            *containers_seen += 1;
+            if let Ok(Object::Reference(id)) = d.get(b"Metadata") {
+                out.insert(*id);
+            }
+            for (_, v) in d.iter() {
+                collect_metadata_ref_ids(v, depth + 1, containers_seen, out);
+            }
+        }
+        Object::Stream(s) => {
+            *containers_seen += 1;
+            if let Ok(Object::Reference(id)) = s.dict.get(b"Metadata") {
+                out.insert(*id);
+            }
+            for (_, v) in s.dict.iter() {
+                collect_metadata_ref_ids(v, depth + 1, containers_seen, out);
+            }
+        }
+        Object::Array(arr) => {
+            *containers_seen += 1;
+            for item in arr.iter().take(MAX_DISARM_ARRAY_SCAN) {
+                collect_metadata_ref_ids(item, depth + 1, containers_seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_unsafe_metadata_ids(
+    doc: &Document,
+    indirect_names: &BTreeMap<ObjectId, Vec<u8>>,
+) -> BTreeSet<ObjectId> {
+    let mut candidate_ids: BTreeSet<ObjectId> = BTreeSet::new();
+    for (&obj_id, obj) in doc.objects.iter().take(MAX_PDF_OBJECTS) {
+        let mut seen = 0usize;
+        collect_metadata_ref_ids(obj, 0, &mut seen, &mut candidate_ids);
+        if let Object::Stream(s) = obj
+            && s.dict
+                .get(b"Type")
+                .ok()
+                .and_then(|o| resolve_name(o, indirect_names))
+                == Some(b"Metadata")
+        {
+            candidate_ids.insert(obj_id);
+        }
+    }
+    let mut unsafe_ids = BTreeSet::new();
+    for id in candidate_ids {
+        if let Some(Object::Stream(stream)) = doc.objects.get(&id)
+            && is_unsafe_metadata_stream(stream)
+        {
+            unsafe_ids.insert(id);
+        }
+    }
+    unsafe_ids
+}
+
 #[allow(clippy::too_many_arguments)]
 fn disarm_object_mut(
     obj: &mut Object,
@@ -274,6 +367,8 @@ fn disarm_object_mut(
     containers_seen: &mut usize,
     indirect_names: &BTreeMap<ObjectId, Vec<u8>>,
     indirect_strings: &BTreeMap<ObjectId, String>,
+    unsafe_metadata_ids: &BTreeSet<ObjectId>,
+    stripped_metadata_ids: &mut BTreeSet<ObjectId>,
     actions: &mut Vec<PdfDisarmAction>,
     stripped_count: &mut usize,
     signature_present: &mut bool,
@@ -322,6 +417,8 @@ fn disarm_object_mut(
                     containers_seen,
                     indirect_names,
                     indirect_strings,
+                    unsafe_metadata_ids,
+                    stripped_metadata_ids,
                     actions,
                     stripped_count,
                     signature_present,
@@ -515,6 +612,28 @@ fn disarm_object_mut(
         }
     }
 
+    let strip_metadata_ref = match dict.get(b"Metadata") {
+        Ok(Object::Reference(meta_id)) if unsafe_metadata_ids.contains(meta_id) => {
+            Some(Some(*meta_id))
+        }
+        Ok(Object::Stream(stream)) if is_unsafe_metadata_stream(stream) => Some(None),
+        _ => None,
+    };
+    if let Some(maybe_id) = strip_metadata_ref
+        && dict.remove(b"Metadata").is_some()
+    {
+        if let Some(meta_id) = maybe_id {
+            stripped_metadata_ids.insert(meta_id);
+        }
+        *stripped_count += 1;
+        actions.push(PdfDisarmAction {
+            kind: PdfDisarmActionKind::Stripped,
+            rule_id: "CDR-PDF-XMP".into(),
+            location: Some(loc.to_owned()),
+            detail: "Stripped unsafe /Metadata XMP stream".into(),
+        });
+    }
+
     for (_, val) in dict.iter_mut() {
         disarm_object_mut(
             val,
@@ -524,6 +643,8 @@ fn disarm_object_mut(
             containers_seen,
             indirect_names,
             indirect_strings,
+            unsafe_metadata_ids,
+            stripped_metadata_ids,
             actions,
             stripped_count,
             signature_present,
