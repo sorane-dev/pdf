@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, content::Content};
 
-use super::{cmap::FontTextDecoder, util::decode_pdf_text_string};
+use super::{
+    cmap::FontTextDecoder,
+    util::{decode_pdf_text_string, obj_f64},
+};
 
 const MAX_PAGE_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CMAP_BYTES: usize = 4 * 1024 * 1024;
@@ -545,12 +548,4 @@ fn build_font_decoders<'a>(
         }
     }
     map
-}
-
-fn obj_f64(obj: &Object) -> Option<f64> {
-    match obj {
-        Object::Integer(i) => Some(*i as f64),
-        Object::Real(r) if r.is_finite() => Some(*r),
-        _ => None,
-    }
 }

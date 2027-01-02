@@ -16,6 +16,7 @@ use std::{
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content};
 use serde::{Deserialize, Serialize};
+use sorane_trust::base64_encode;
 
 use super::{
     ccitt::{CcittParams, decode_ccitt_to_1bit},
@@ -25,11 +26,11 @@ use super::{
         PdfColorSpace, PdfFunction, cmyk_to_srgb, color_space_from_icc_bytes, resolve_color_space,
         resolve_default_device_cs, unit_to_u8,
     },
-    shading::rasterize_mesh_or_function_shading,
+    shading::{rasterize_mesh_or_function_shading, sample_shading_stops},
     ttf::{TtfFont, extract_opentype_cff, extract_opentype_cff2},
     type1::Type1Font,
 };
-use crate::util::{decode_pdf_text_string, escape_xml};
+use crate::util::{decode_pdf_text_string, escape_xml, obj_f64};
 
 const MAX_PAGE_CONTENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PAGE_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
@@ -54,7 +55,6 @@ mod stream;
 pub(crate) use annotations::page_geometry;
 use annotations::*;
 use fonts::*;
-pub(crate) use images::render_single_page;
 use images::*;
 use state::*;
 use stream::*;
@@ -106,6 +106,34 @@ pub(crate) fn render_document_pages_svg(doc: &Document, max_pages: usize) -> Vec
         }
     }
     out
+}
+
+/// Render a single 1-based page from a loaded `lopdf::Document` to a standalone SVG.
+pub(crate) fn render_single_page(
+    doc: &Document,
+    page_num: u32,
+    page_id: ObjectId,
+) -> Option<PdfRenderedPage> {
+    let page_id_to_num: BTreeMap<ObjectId, u32> = doc
+        .get_pages()
+        .into_iter()
+        .map(|(num, id)| (id, num))
+        .collect();
+    let fonts = build_font_map_for_page(doc, page_id);
+    let font_list = [fonts];
+    let pages = [(page_num, page_id)];
+    let font_buffers = load_embedded_font_buffers_for_pages(doc, &pages, &font_list);
+    let embedded_fonts = parse_embedded_fonts(&font_buffers);
+    let ocg = OcgState::from_document(doc);
+    render_page_with_cache(
+        doc,
+        page_num,
+        page_id,
+        &font_list[0],
+        &embedded_fonts,
+        &ocg,
+        &page_id_to_num,
+    )
 }
 
 fn render_page_with_cache<'a, 'c>(

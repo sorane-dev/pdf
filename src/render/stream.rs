@@ -2,6 +2,12 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
+pub(super) struct CachedGlyph {
+    pub(super) def_id: Option<u32>,
+    pub(super) width: Option<f64>,
+}
+
 pub(super) struct PageRenderer<'a, 'c> {
     pub(super) doc: &'a Document,
     pub(super) embedded_fonts: &'c BTreeMap<ObjectId, EmbeddedFont<'c>>,
@@ -12,8 +18,8 @@ pub(super) struct PageRenderer<'a, 'c> {
     pub(super) saved_body_bytes: usize,
     pub(super) decompressed_bytes: usize,
     pub(super) stream_cache: BTreeMap<ObjectId, Arc<Vec<u8>>>,
-    pub(super) glyph_defs: BTreeMap<(ObjectId, usize), String>,
-    pub(super) glyph_seq: usize,
+    pub(super) glyph_defs: BTreeMap<(ObjectId, usize), CachedGlyph>,
+    pub(super) glyph_seq: u32,
     pub(super) diagnostics: Vec<String>,
     pub(super) ops_executed: usize,
     pub(super) clip_seq: usize,
@@ -777,7 +783,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     self.geom.view_width,
                     self.geom.view_height,
                 )?;
-                let png = encode_minimal_png(
+                let href = encode_png_data_uri(
                     raster.width_px,
                     raster.height_px,
                     8,
@@ -785,7 +791,6 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     raster.width_px as usize * 4,
                     &raster.rgba,
                 );
-                let href = format!("data:image/png;base64,{}", encode_base64(&png));
                 let op_attr = if pat_ca < 0.995 {
                     format!(r#" opacity="{pat_ca:.3}""#)
                 } else {
@@ -1052,7 +1057,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 self.geom.view_width,
                 self.geom.view_height,
             ) {
-                let png = encode_minimal_png(
+                let href = encode_png_data_uri(
                     raster.width_px,
                     raster.height_px,
                     8,
@@ -1060,7 +1065,6 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                     raster.width_px as usize * 4,
                     &raster.rgba,
                 );
-                let href = format!("data:image/png;base64,{}", encode_base64(&png));
                 let opacity_attr = if (self.state.fill_alpha - 1.0).abs() > 0.005 {
                     format!(r#" opacity="{:.3}""#, self.state.fill_alpha)
                 } else {
@@ -1864,13 +1868,9 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 break;
             }
             let gid = resolve_embedded_gid(embedded, font, code);
-            let mut glyph_width: Option<f64> = None;
-            let glyph_ref = if let Some(gid) = gid {
-                if let Some(existing_id) = self.glyph_defs.get(&(font_id, gid)) {
-                    if let EmbeddedFont::Ttf(ttf) = embedded {
-                        glyph_width = ttf.advance_width_1000(gid);
-                    }
-                    Some(existing_id.clone())
+            let cached = if let Some(gid) = gid {
+                if let Some(&existing) = self.glyph_defs.get(&(font_id, gid)) {
+                    existing
                 } else {
                     let rendered = match embedded {
                         EmbeddedFont::Cff(cff) => cff.render_gid(gid).map(|g| (g.path_d, g.width)),
@@ -1879,26 +1879,38 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                             t1.render_gid(gid).map(|g| (g.path_d, Some(g.width)))
                         }
                     };
-                    if let Some((path_d, width)) = rendered {
-                        glyph_width = width;
+                    let entry = if let Some((path_d, width)) = rendered {
                         if path_d.is_empty() {
-                            self.glyph_defs.insert((font_id, gid), String::new());
-                            Some(String::new())
+                            CachedGlyph {
+                                def_id: None,
+                                width,
+                            }
                         } else {
-                            let id = format!("g{}", self.glyph_seq);
-                            self.glyph_seq += 1;
+                            let id = self.glyph_seq;
+                            self.glyph_seq = self.glyph_seq.saturating_add(1);
                             let _ =
-                                writeln!(self.defs, r#"<path id="{id}" d="{}"/>"#, path_d.trim());
-                            self.glyph_defs.insert((font_id, gid), id.clone());
-                            Some(id)
+                                writeln!(self.defs, r#"<path id="g{id}" d="{}"/>"#, path_d.trim());
+                            CachedGlyph {
+                                def_id: Some(id),
+                                width,
+                            }
                         }
                     } else {
-                        None
-                    }
+                        CachedGlyph {
+                            def_id: None,
+                            width: None,
+                        }
+                    };
+                    self.glyph_defs.insert((font_id, gid), entry);
+                    entry
                 }
             } else {
-                None
+                CachedGlyph {
+                    def_id: None,
+                    width: None,
+                }
             };
+            let glyph_width = cached.width;
 
             let (ox, oy, dx, dy) = if font.is_vertical {
                 let (w1, vx, vy) = font.vert_metrics(code, glyph_width);
@@ -1925,8 +1937,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
 
             if self.oc_hidden_depth == 0
                 && (do_fill || do_stroke || do_clip)
-                && let Some(ref gid_name) = glyph_ref
-                && !gid_name.is_empty()
+                && let Some(def_id) = cached.def_id
             {
                 let sx_s = 0.001 * font_sz * h_scale;
                 let sy_s = 0.001 * font_sz;
@@ -1949,13 +1960,13 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
                 if do_fill || do_stroke {
                     let _ = writeln!(
                         self.body,
-                        r##"<use href="#{gid_name}" transform="matrix({ma:.5} {mb:.5} {mc:.5} {md:.5} {me:.2} {mf:.2})" fill="{fill_attr}"{fill_op_attr}{stroke_attrs}{state_attrs}/>"##
+                        r##"<use href="#g{def_id}" transform="matrix({ma:.5} {mb:.5} {mc:.5} {md:.5} {me:.2} {mf:.2})" fill="{fill_attr}"{fill_op_attr}{stroke_attrs}{state_attrs}/>"##
                     );
                 }
                 if do_clip {
                     let _ = write!(
                         self.text_clip_buf,
-                        r##"<use href="#{gid_name}" transform="matrix({ma:.5} {mb:.5} {mc:.5} {md:.5} {me:.2} {mf:.2})"/>"##
+                        r##"<use href="#g{def_id}" transform="matrix({ma:.5} {mb:.5} {mc:.5} {md:.5} {me:.2} {mf:.2})"/>"##
                     );
                 }
             }
@@ -2261,7 +2272,7 @@ impl<'a, 'c> PageRenderer<'a, 'c> {
             && let Some(jpeg_bytes) = decode_stream_before_terminal_filter(stream, &filters)
             && jpeg_bytes.len() <= MAX_IMAGE_BYTES
         {
-            let href = format!("data:image/jpeg;base64,{}", encode_base64(&jpeg_bytes));
+            let href = format!("data:image/jpeg;base64,{}", base64_encode(&jpeg_bytes));
             // Optional /SMask on JPEG image -> SVG luminance <mask>
             let img_mask_attr = if let Some(smask_uri) = encode_image_smask_png(self.doc, stream) {
                 self.mask_seq += 1;

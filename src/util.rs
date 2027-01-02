@@ -269,3 +269,43 @@ pub(crate) fn decode_pdf_text_string(obj: &lopdf::Object) -> Option<String> {
     }
     lopdf::decode_text_string(obj).ok()
 }
+
+/// Extract a finite `f64` from a PDF numeric object (`Integer` or `Real`).
+pub(crate) fn obj_f64(o: &lopdf::Object) -> Option<f64> {
+    match o {
+        lopdf::Object::Integer(i) => Some(*i as f64),
+        lopdf::Object::Real(f) if f.is_finite() => Some(*f),
+        _ => None,
+    }
+}
+
+/// Return `true` if `b` is one of the six PDF whitespace bytes (ISO 32000-1 Table 1).
+pub(crate) fn is_pdf_whitespace(b: u8) -> bool {
+    matches!(b, 0 | b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
+}
+
+/// Load a PDF from memory with strict-first, lenient-fallback parsing and a bounded stream
+/// decompression limit. `InvalidPassword` errors from strict parsing are returned immediately
+/// rather than retried leniently.
+pub(crate) fn load_pdf_mem_bounded(
+    bytes: &[u8],
+    password: Option<&str>,
+    max_decompressed_size: usize,
+) -> Result<lopdf::Document, lopdf::Error> {
+    let load = |strict| {
+        lopdf::Document::load_mem_with_options(
+            bytes,
+            lopdf::LoadOptions {
+                strict,
+                password: password.map(str::to_owned),
+                max_decompressed_size: Some(max_decompressed_size),
+                ..lopdf::LoadOptions::default()
+            },
+        )
+    };
+    match load(true) {
+        Ok(doc) => Ok(doc),
+        Err(lopdf::Error::InvalidPassword) => Err(lopdf::Error::InvalidPassword),
+        Err(_) => load(false),
+    }
+}

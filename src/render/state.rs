@@ -289,14 +289,6 @@ impl OcgState {
     }
 }
 
-pub(super) fn obj_f64(o: &Object) -> Option<f64> {
-    match o {
-        Object::Integer(i) => Some(*i as f64),
-        Object::Real(f) if f.is_finite() => Some(*f),
-        _ => None,
-    }
-}
-
 pub(super) fn arg_f64(args: &[Object], idx: usize) -> Option<f64> {
     args.get(idx).and_then(obj_f64)
 }
