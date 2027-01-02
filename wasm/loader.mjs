@@ -311,6 +311,13 @@ export async function disarmPdfJson(input, options = {}) {
 }
 
 /**
+ * Disarm active PDF content (CDR) and return the parsed `{ report, disarmed_pdf_base64 }` object.
+ */
+export async function disarmPdf(input, options = {}) {
+  return JSON.parse(await disarmPdfJson(input, options));
+}
+
+/**
  * Disarm active PDF content (CDR) and return reconstructed PDF bytes (`Uint8Array`).
  */
 export async function disarmPdfBytes(input, options = {}) {

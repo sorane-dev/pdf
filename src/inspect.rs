@@ -134,6 +134,13 @@ impl PdfEmbeddedFile {
 /// - Keeps only the final path segment after `/` and `\`.
 /// - Strips Windows drive prefixes (such as `C:`) and leading/trailing whitespace.
 /// - Replaces empty names, `"."`, `".."`, and names with leading dots with `"attachment"`.
+///
+/// ```
+/// use sorane_pdf::sanitize_attachment_filename;
+///
+/// assert_eq!(sanitize_attachment_filename("../../etc/invoice.xml"), "invoice.xml");
+/// assert_eq!(sanitize_attachment_filename(".."), "attachment");
+/// ```
 pub fn sanitize_attachment_filename(name: &str) -> String {
     let no_ctrl: String = name.chars().filter(|c| !c.is_ascii_control()).collect();
     let mut segment = no_ctrl.rsplit(['/', '\\']).next().unwrap_or("");

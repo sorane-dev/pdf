@@ -5,6 +5,22 @@ All notable changes to `sorane-pdf` (and `@sorane/pdf`) are documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2027-01-02
+
+### Security
+- **XMP `/Metadata` XXE / XInclude / Encoding Hardening (#15)**: Added `PdfFindingCode::PdfUnsafeXmpMetadata` and `PdfXmlPayloadKind::XmpMetadata` to detect `<!DOCTYPE`, `<!ENTITY`, `xi:include`, unsafe attribute URIs, and UTF-7/UTF-32 encodings in PDF `/Metadata` streams, with CDR stripping (`CDR-PDF-XMP`) for referenced, inline, and orphaned `/Type /Metadata` streams.
+- **SORANE-SEC-GL Supply-Chain & Wasm Hardening (#11, #12, #13)**: Added Security CI Triad (Gitleaks, zizmor, OSV-Scanner), CBOM policy validation (`docs/security/cbom.cdx.json`), fail-closed SHA-384 / Ed25519 + ML-DSA-87 manifest verification in `wasm/loader.mjs`, wired `scripts/test-wasm-loader-security.mjs` and `fuzz/` compile verification into CI, and bumped `wasm-bindgen` / `js-sys`.
+
+### Added
+- **Typed `@sorane/pdf` Wasm API**: Added `disarmPdf()` parsed helper in `wasm/loader.mjs` and strongly-typed TypeScript interfaces (`PdfSecurityAuditReport`, `PdfDisarmReport`, `PdfDisarmResult`, `TrustPresetInfo`, `PdfSignatureVerification`, and supporting types) in `wasm/loader.d.mts`, replacing `unknown` return types.
+- **Executable Rustdoc Examples**: Added runnable doctests covering `inspect_pdf`, `render_pdf_page_svg`, `audit_pdf_security`, and `disarm_pdf`.
+
+### Changed & Fixed
+- **Architecture & Performance (#14, #16, #17)**:
+  - Split `render.rs`, `audit.rs`, and `color.rs` into cohesive submodules (`render/{annotations,fonts,images,paint,png,state,stream,text}`, `audit/shadow`, `color/function`).
+  - Fixed cached embedded glyph advance widths (`CachedGlyph` / `(seq, width)` caching), duplicate `/DSS /VRI` merging on repeated `append_pdf_dss`, and `PdfFunction::eval_into` zero-allocation evaluation.
+  - Replaced bit-by-bit PNG CRC-32 with a 256-entry LUT, deduplicated shared PDF helpers into `src/util.rs` and `tests/common/mod.rs`, and removed unused direct dependencies (`base64`, `hex`, `time`).
+
 ## [0.2.2] - 2026-12-31
 
 ### Fixed
