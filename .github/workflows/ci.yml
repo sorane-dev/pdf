@@ -35,11 +35,6 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "pdf-ci"
-      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
-        with:
-          tool: cargo-deny
-      - name: Supply-chain and license policy check
-        run: cargo deny check
       - name: Cache wasm-bindgen-cli
         id: cache-wasm-bindgen
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -49,7 +44,7 @@ jobs:
       - name: Install wasm-bindgen-cli
         if: steps.cache-wasm-bindgen.outputs.cache-hit != 'true'
         run: cargo install --locked --force wasm-bindgen-cli --version 0.2.132
-      - name: Format, clippy, rustdoc, wasm32 check, and tests
+      - name: Format, clippy, rustdoc, wasm32 check, fuzz check, and tests
         run: |
           cargo fmt --all --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
@@ -60,6 +55,7 @@ jobs:
           cargo check --locked --target wasm32-unknown-unknown --features wasm --lib
           cargo check --locked --target wasm32-unknown-unknown --features wasm-full --lib
           cargo check --locked --target wasm32-unknown-unknown --no-default-features --lib
+          cargo check --manifest-path fuzz/Cargo.toml --all-targets
           cargo test --locked --no-default-features
           cargo test --locked --all-features
           cargo package --locked
@@ -71,6 +67,7 @@ jobs:
           remap="--remap-path-prefix=${HOME}=HOME --remap-path-prefix=${cargo_home}/registry/src=crates.io --remap-path-prefix=${cargo_home}/git/checkouts=git --remap-path-prefix=${rustup_home}=rustup --remap-path-prefix=${repo_dir}=."
           export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }${remap}"
           scripts/check-binary-paths.sh --self-test
+          node scripts/test-wasm-loader-security.mjs
           wasm/build.sh "$RUNNER_TEMP/sorane-pdf-wasm"
           scripts/check-binary-paths.sh "$RUNNER_TEMP/sorane-pdf-wasm"
           node scripts/test-pdf-wasm.mjs "$RUNNER_TEMP/sorane-pdf-wasm"

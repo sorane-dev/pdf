@@ -8,6 +8,44 @@
 //! Shading Types 1–7, Tiling/Shading Patterns, `/Link` overlays, and AcroForm widgets),
 //! static PDF security auditing, PDF Content Disarm & Reconstruction (CDR),
 //! and optional PAdES signature & RFC 3161 document timestamp signing/verification (`pades` feature).
+//!
+//! # Quick Start
+//!
+//! ```
+//! use sorane_pdf::{
+//!     PdfDisarmOptions, audit_pdf_security, disarm_pdf, inspect_pdf, render_pdf_page_svg,
+//! };
+//!
+//! // Minimal valid single-page PDF 1.4 document.
+//! let pdf: &[u8] = concat!(
+//!     "%PDF-1.4\n",
+//!     "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+//!     "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+//!     "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>\nendobj\n",
+//!     "xref\n0 4\n",
+//!     "0000000000 65535 f \n",
+//!     "0000000009 00000 n \n",
+//!     "0000000058 00000 n \n",
+//!     "0000000115 00000 n \n",
+//!     "trailer\n<< /Size 4 /Root 1 0 R >>\n",
+//!     "startxref\n183\n%%EOF\n",
+//! )
+//! .as_bytes();
+//!
+//! let info = inspect_pdf(pdf)?;
+//! assert_eq!(info.page_count, 1);
+//!
+//! let page = render_pdf_page_svg(pdf, 1)?;
+//! assert!(page.svg.starts_with("<svg"));
+//! assert!(!page.svg.contains("style="));
+//!
+//! let report = audit_pdf_security(pdf);
+//! assert!(report.safe);
+//!
+//! let disarmed = disarm_pdf(pdf, &PdfDisarmOptions::strict())?;
+//! assert!(disarmed.report.output_safe);
+//! # Ok::<(), sorane_pdf::PdfError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]

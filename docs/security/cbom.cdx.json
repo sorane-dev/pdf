@@ -6,7 +6,7 @@
     "component": {
       "type": "library",
       "name": "sorane-pdf",
-      "version": "0.2.2",
+      "version": "0.2.3",
       "description": "Clean-room pure-Rust PDF inspection, rendering, CDR, and PAdES verification/signing stack."
     }
   },

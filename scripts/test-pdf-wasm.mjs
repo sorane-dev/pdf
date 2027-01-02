@@ -103,12 +103,32 @@ const html = await pdfMod.renderPdfPagesHtml(samplePdf, { ...opts, password: "" 
 assert.ok(html.includes("<svg"));
 assert.ok(html.includes("ページ 1 (i)"), "expected logical page label in HTML caption");
 
-// 3. Static security audit & CDR
+// 3. Static security audit & CDR (including disarmPdf() parsed helper & hostile XMP XXE)
 const audit = await pdfMod.auditPdfSecurity(samplePdf, opts);
 assert.equal(audit.safe, true);
 
 const disarmed = await pdfMod.disarmPdfBytes(samplePdf, { ...opts, disarm: { strict: true } });
 assert.ok(disarmed instanceof Uint8Array && disarmed.length > 0);
+
+const disarmResult = await pdfMod.disarmPdf(samplePdf, { ...opts, disarm: { strict: true } });
+assert.equal(disarmResult.report.output_safe, true);
+assert.ok(typeof disarmResult.disarmed_pdf_base64 === "string" && disarmResult.disarmed_pdf_base64.length > 0);
+
+const hostileXmp =
+  '<?xml version="1.0"?><!DOCTYPE rdf:RDF [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><x:xmpmeta xmlns:x="adobe:ns:meta/">&xxe;</x:xmpmeta>';
+const hostileXmpPdf = await pdfMod.embedPdfXmp(samplePdf, hostileXmp, opts);
+const hostileAudit = await pdfMod.auditPdfSecurity(hostileXmpPdf, opts);
+assert.equal(hostileAudit.safe, false, "hostile XMP DOCTYPE/ENTITY must fail audit");
+assert.ok(
+  hostileAudit.findings.some((f) => f.code === "pdf_unsafe_xmp_metadata"),
+  `expected pdf_unsafe_xmp_metadata finding, got ${JSON.stringify(hostileAudit.findings)}`,
+);
+const hostileDisarm = await pdfMod.disarmPdf(hostileXmpPdf, opts);
+assert.equal(hostileDisarm.report.output_safe, true, "CDR must strip hostile XMP metadata");
+assert.ok(
+  hostileDisarm.report.actions.some((a) => a.rule_id === "CDR-PDF-XMP"),
+  `expected CDR-PDF-XMP action, got ${JSON.stringify(hostileDisarm.report.actions)}`,
+);
 
 // 4. PDF/A-3 hybrid attachment + XMP embedding
 const xmp =

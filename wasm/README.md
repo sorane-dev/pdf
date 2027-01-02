@@ -4,7 +4,7 @@ Clean-room, `#![forbid(unsafe_code)]`, pure-Rust PDF 1.4–2.0 stack compiled to
 
 - **Inspect**: PDF metadata, PDF/A-1/2/3/4 XMP conformance, Tagged PDF `/StructTreeRoot` & MCID reading-order text, `/PageLabels`, `/Outlines`, `/OutputIntents`, embedded file discovery, and automatic/explicit RC4 & AES-128/256 decryption (`inspectPdf`).
 - **Render**: Strict-CSP-safe PDF-to-SVG & HTML rendering — CFF 1.0, OpenType CFF2 / Variable Fonts, TrueType, Type 1, Type 3, JPEG2000 (`JPXDecode`), `JBIG2Decode`, CCITT Group 4 fax, Adobe-Japan1 CMap, vertical writing, PDF 1.4 transparency groups, Shading Types 1–7, Tiling/Shading Patterns, `/Link` overlays, `/AP` annotations, and AcroForm widgets (`renderPdfPageSvg`, `renderPdfPagesSvg`, `renderPdfPagesHtml`).
-- **Audit & CDR**: Static security audit for `/JavaScript`, active actions, `/XFA`, external URIs, embedded files, and PDF Shadow Attacks (`auditPdfSecurity`), plus Content Disarm & Reconstruction (`disarmPdfJson`, `disarmPdfBytes`).
+- **Audit & CDR**: Static security audit for `/JavaScript`, active actions, `/XFA`, unsafe `/Metadata` XMP streams, external streams/URIs, embedded files, and PDF Shadow Attacks (`auditPdfSecurity`), plus Content Disarm & Reconstruction (`disarmPdf`, `disarmPdfJson`, `disarmPdfBytes`).
 - **PDF/A-3 Hybrid**: Incremental `/AF` Associated Files and uncompressed `/Metadata` XMP embedding (`embedPdfAttachment`, `embedPdfXmp`, `embedPdfA3Hybrid`).
 - **PAdES B-B / B-T / B-LT / B-LTA (`full` variant)**:
   - Offline signature, ByteRange, CMS/CAdES, RFC 3161 DocTimeStamp, and certificate path verification (`verifyPdfSignatures`, `trustPresets`).
