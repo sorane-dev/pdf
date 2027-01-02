@@ -477,7 +477,22 @@ pub fn append_pdf_dss(pdf_bytes: &[u8], dss: &PdfDssData) -> Result<Vec<u8>, Pdf
                     "VRI entry key must be a 40-character hex SHA-1 digest".into(),
                 ));
             }
-            let mut sig_vri = Dictionary::new();
+            let (vri_entry_id, mut sig_vri) = match vri_dict.get(key.as_bytes()) {
+                Ok(Object::Reference(id)) => {
+                    let existing = doc.get_dictionary(*id).ok().cloned().unwrap_or_default();
+                    (*id, existing)
+                }
+                Ok(Object::Dictionary(d)) => {
+                    let id = (next_id, 0);
+                    next_id = next_id.saturating_add(1);
+                    (id, d.clone())
+                }
+                _ => {
+                    let id = (next_id, 0);
+                    next_id = next_id.saturating_add(1);
+                    (id, Dictionary::new())
+                }
+            };
             append_dss_stream_array(
                 &doc,
                 &mut sig_vri,
@@ -502,8 +517,6 @@ pub fn append_pdf_dss(pdf_bytes: &[u8], dss: &PdfDssData) -> Result<Vec<u8>, Pdf
                 &mut next_id,
                 &mut new_objects,
             );
-            let vri_entry_id = (next_id, 0);
-            next_id = next_id.saturating_add(1);
             new_objects.push((vri_entry_id, Object::Dictionary(sig_vri)));
             vri_dict.set(key, Object::Reference(vri_entry_id));
         }
@@ -819,7 +832,7 @@ fn unique_signature_field_name(doc: &Document, prefix: &str) -> String {
             _ => continue,
         };
         if let Ok(t) = dict.get(b"T")
-            && let Ok(name) = lopdf::decode_text_string(t)
+            && let Some(name) = crate::util::decode_pdf_text_string(t)
         {
             existing.insert(name);
         }
@@ -931,14 +944,19 @@ fn embed_hex_contents(
     hex_capacity: usize,
     der_bytes: &[u8],
 ) -> Result<(), PdfError> {
-    let encoded = hex::encode(der_bytes);
-    if encoded.len() > hex_capacity {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let needed = der_bytes.len().saturating_mul(2);
+    if needed > hex_capacity {
         return Err(PdfError::SizeLimit(format!(
             "CMS/timestamp DER ({} bytes) exceeds reserved /Contents slot ({} bytes)",
             der_bytes.len(),
             hex_capacity / 2
         )));
     }
-    pdf_bytes[hex_start..hex_start + encoded.len()].copy_from_slice(encoded.as_bytes());
+    let dest = &mut pdf_bytes[hex_start..hex_start + needed];
+    for (idx, &byte) in der_bytes.iter().enumerate() {
+        dest[idx * 2] = HEX[(byte >> 4) as usize];
+        dest[idx * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
     Ok(())
 }

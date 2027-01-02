@@ -21,9 +21,28 @@
       },
       "evidence": {
         "occurrences": [
+          { "location": "src/disarm.rs" },
+          { "location": "src/inspect.rs" },
           { "location": "src/pades.rs" },
+          { "location": "src/pades_sign.rs" },
           { "location": "src/wasm.rs" },
           { "location": "src/wasm_bridge.rs" }
+        ]
+      }
+    },
+    {
+      "bom-ref": "pdf-crypto-sha384-sri",
+      "type": "cryptographic-asset",
+      "name": "SHA-384",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "hash", "parameterSetIdentifier": "SHA-384", "cryptoFunctions": ["digest"], "nistQuantumSecurityLevel": 4 }
+      },
+      "evidence": {
+        "occurrences": [
+          { "location": "src/pades_sign.rs" },
+          { "location": "wasm/loader.mjs" },
+          { "location": "wasm/emit-manifest.mjs" }
         ]
       }
     },
@@ -33,10 +52,48 @@
       "name": "RS256",
       "cryptoProperties": {
         "assetType": "algorithm",
-        "algorithmProperties": { "primitive": "signature", "parameterSetIdentifier": "RS256", "cryptoFunctions": ["verify"], "nistQuantumSecurityLevel": 0 }
+        "algorithmProperties": { "primitive": "signature", "parameterSetIdentifier": "RS256", "cryptoFunctions": ["sign", "verify"], "nistQuantumSecurityLevel": 0 }
       },
       "properties": [{ "name": "ca:target-migration-date", "value": "2035-12-31" }],
-      "evidence": { "occurrences": [{ "location": "src/pades.rs" }] }
+      "evidence": {
+        "occurrences": [
+          { "location": "src/pades.rs" },
+          { "location": "src/pades_sign.rs" }
+        ]
+      }
+    },
+    {
+      "bom-ref": "pdf-crypto-ecdsa-pades",
+      "type": "cryptographic-asset",
+      "name": "ES256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "signature", "parameterSetIdentifier": "ES256", "cryptoFunctions": ["sign", "verify"], "nistQuantumSecurityLevel": 0 }
+      },
+      "properties": [{ "name": "ca:target-migration-date", "value": "2035-12-31" }],
+      "evidence": {
+        "occurrences": [
+          { "location": "src/pades.rs" },
+          { "location": "src/pades_sign.rs" },
+          { "location": "src/wasm_bridge.rs" }
+        ]
+      }
+    },
+    {
+      "bom-ref": "pdf-crypto-mldsa-pades",
+      "type": "cryptographic-asset",
+      "name": "ML-DSA-65",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": { "primitive": "signature", "parameterSetIdentifier": "ML-DSA-65", "cryptoFunctions": ["sign", "verify"], "nistQuantumSecurityLevel": 3 }
+      },
+      "evidence": {
+        "occurrences": [
+          { "location": "src/pades.rs" },
+          { "location": "src/pades_sign.rs" },
+          { "location": "wasm/emit-manifest.mjs" }
+        ]
+      }
     }
   ]
 }

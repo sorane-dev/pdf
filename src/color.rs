@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use lopdf::{Dictionary, Document, Object, Stream};
 
-use crate::util::obj_f64;
+use crate::util::{obj_f64, read_f64_array, read_u32_be, resolve_dict, resolve_stream};
 
 const MAX_COLOR_DEPTH: usize = 6;
 const MAX_FUNC_DEPTH: usize = 6;
@@ -181,8 +181,9 @@ impl PdfColorSpace {
             }
             Self::Separation { alternate, tint_fn } => {
                 let tint = comps.first()?.clamp(0.0, 1.0);
-                let alt_comps = tint_fn.eval(&[tint])?;
-                alternate.to_rgb(&alt_comps)
+                let mut alt_comps = [0.0f64; 16];
+                let n = tint_fn.eval_into(&[tint], &mut alt_comps)?;
+                alternate.to_rgb(&alt_comps[..n])
             }
             Self::DeviceN {
                 num_components,
@@ -192,8 +193,9 @@ impl PdfColorSpace {
                 if comps.len() < *num_components {
                     return None;
                 }
-                let alt_comps = tint_fn.eval(&comps[..*num_components])?;
-                alternate.to_rgb(&alt_comps)
+                let mut alt_comps = [0.0f64; 16];
+                let n = tint_fn.eval_into(&comps[..*num_components], &mut alt_comps)?;
+                alternate.to_rgb(&alt_comps[..n])
             }
             Self::Indexed { palette_rgb } => {
                 if palette_rgb.is_empty() {
@@ -225,6 +227,14 @@ pub(crate) fn resolve_default_device_cs(
     resources: Option<&Dictionary>,
     device_name: &[u8],
 ) -> Arc<PdfColorSpace> {
+    Arc::new(resolve_default_device_cs_inner(doc, resources, device_name))
+}
+
+fn resolve_default_device_cs_inner(
+    doc: &Document,
+    resources: Option<&Dictionary>,
+    device_name: &[u8],
+) -> PdfColorSpace {
     let default_key: Option<&[u8]> = match device_name {
         b"DeviceGray" | b"G" => Some(b"DefaultGray"),
         b"DeviceRGB" | b"RGB" => Some(b"DefaultRGB"),
@@ -237,13 +247,13 @@ pub(crate) fn resolve_default_device_cs(
         && let Ok(override_obj) = cs_dict.get_deref(key, doc)
         && let Some(cs) = resolve_color_space_inner(doc, resources, override_obj, 1)
     {
-        return Arc::new(cs);
+        return cs;
     }
-    Arc::new(match device_name {
+    match device_name {
         b"DeviceGray" | b"G" => PdfColorSpace::DeviceGray,
         b"DeviceCMYK" | b"CMYK" => PdfColorSpace::DeviceCmyk,
         _ => PdfColorSpace::DeviceRgb,
-    })
+    }
 }
 
 fn resolve_color_space_inner(
@@ -261,36 +271,21 @@ fn resolve_color_space_inner(
     };
     match cs_obj {
         Object::Name(n) => match n.as_slice() {
-            b"DeviceGray" | b"G" => {
-                if depth == 0 {
-                    return Some(
-                        resolve_default_device_cs(doc, resources, b"DeviceGray")
-                            .as_ref()
-                            .clone(),
-                    );
-                }
-                Some(PdfColorSpace::DeviceGray)
-            }
-            b"DeviceRGB" | b"RGB" => {
-                if depth == 0 {
-                    return Some(
-                        resolve_default_device_cs(doc, resources, b"DeviceRGB")
-                            .as_ref()
-                            .clone(),
-                    );
-                }
-                Some(PdfColorSpace::DeviceRgb)
-            }
-            b"DeviceCMYK" | b"CMYK" => {
-                if depth == 0 {
-                    return Some(
-                        resolve_default_device_cs(doc, resources, b"DeviceCMYK")
-                            .as_ref()
-                            .clone(),
-                    );
-                }
-                Some(PdfColorSpace::DeviceCmyk)
-            }
+            b"DeviceGray" | b"G" => Some(if depth == 0 {
+                resolve_default_device_cs_inner(doc, resources, b"DeviceGray")
+            } else {
+                PdfColorSpace::DeviceGray
+            }),
+            b"DeviceRGB" | b"RGB" => Some(if depth == 0 {
+                resolve_default_device_cs_inner(doc, resources, b"DeviceRGB")
+            } else {
+                PdfColorSpace::DeviceRgb
+            }),
+            b"DeviceCMYK" | b"CMYK" => Some(if depth == 0 {
+                resolve_default_device_cs_inner(doc, resources, b"DeviceCMYK")
+            } else {
+                PdfColorSpace::DeviceCmyk
+            }),
             b"Pattern" => Some(PdfColorSpace::Pattern { base: None }),
             other => {
                 let res = resources?;
@@ -320,9 +315,10 @@ fn resolve_color_space_inner(
                 }
                 b"CalRGB" => {
                     let dict = resolve_dict(doc, arr.get(1)?)?;
-                    let wp = read_f64_3(doc, dict, b"WhitePoint").unwrap_or([0.9505, 1.0, 1.089]);
-                    let gamma = read_f64_3(doc, dict, b"Gamma").unwrap_or([1.0, 1.0, 1.0]);
-                    let matrix = read_f64_9(doc, dict, b"Matrix")
+                    let wp = read_f64_array::<3>(doc, dict, b"WhitePoint")
+                        .unwrap_or([0.9505, 1.0, 1.089]);
+                    let gamma = read_f64_array::<3>(doc, dict, b"Gamma").unwrap_or([1.0, 1.0, 1.0]);
+                    let matrix = read_f64_array::<9>(doc, dict, b"Matrix")
                         .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
                     Some(PdfColorSpace::CalRgb {
                         white_point: wp,
@@ -332,9 +328,10 @@ fn resolve_color_space_inner(
                 }
                 b"Lab" => {
                     let dict = resolve_dict(doc, arr.get(1)?)?;
-                    let wp = read_f64_3(doc, dict, b"WhitePoint").unwrap_or([0.9505, 1.0, 1.089]);
-                    let raw_range =
-                        read_f64_4(doc, dict, b"Range").unwrap_or([-100.0, 100.0, -100.0, 100.0]);
+                    let wp = read_f64_array::<3>(doc, dict, b"WhitePoint")
+                        .unwrap_or([0.9505, 1.0, 1.089]);
+                    let raw_range = read_f64_array::<4>(doc, dict, b"Range")
+                        .unwrap_or([-100.0, 100.0, -100.0, 100.0]);
                     let range = [
                         raw_range[0].min(raw_range[1]),
                         raw_range[0].max(raw_range[1]),
@@ -352,26 +349,16 @@ fn resolve_color_space_inner(
                     let icc_bytes = prof
                         .decompressed_content_with_limit(MAX_ICC_PROFILE_BYTES)
                         .ok();
-                    match n {
-                        Some(1) => {
-                            let gamma = icc_bytes
-                                .as_deref()
-                                .and_then(parse_icc_gray_gamma)
-                                .unwrap_or(2.2);
-                            Some(PdfColorSpace::IccGray { gamma })
-                        }
-                        Some(3) => {
-                            let (trc, matrix_d50) = icc_bytes
-                                .as_deref()
-                                .and_then(parse_icc_rgb_matrix_trc)
-                                .unwrap_or(([2.2, 2.2, 2.2], None));
-                            Some(PdfColorSpace::IccRgb { trc, matrix_d50 })
-                        }
-                        Some(4) => Some(PdfColorSpace::IccCmyk),
-                        _ => prof.dict.get_deref(b"Alternate", doc).ok().and_then(|alt| {
-                            resolve_color_space_inner(doc, resources, alt, depth + 1)
-                        }),
+                    if let Some(ch) = n.and_then(|v| u8::try_from(v).ok())
+                        && let Some(cs) =
+                            color_space_from_icc_bytes(icc_bytes.as_deref().unwrap_or(&[]), ch)
+                    {
+                        return Some(cs);
                     }
+                    prof.dict
+                        .get_deref(b"Alternate", doc)
+                        .ok()
+                        .and_then(|alt| resolve_color_space_inner(doc, resources, alt, depth + 1))
                 }
                 b"Separation" => {
                     let alt_obj = arr.get(2)?;
@@ -475,11 +462,6 @@ fn map_indexed_component(base: &PdfColorSpace, comp_idx: usize, unit: f64) -> f6
 // ---------------------------------------------------------------------------
 // Minimal ICC v2/v4 Matrix/TRC profile parser (pure-Rust, zero-dependency)
 // ---------------------------------------------------------------------------
-
-fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    let b = data.get(off..off + 4)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
 
 fn read_s15fixed16(data: &[u8], off: usize) -> Option<f64> {
     let raw = read_u32_be(data, off)? as i32;
@@ -660,6 +642,10 @@ fn xyz_d65_to_srgb(x: f64, y: f64, z: f64) -> [u8; 3] {
 
 /// Standard ISO 32000-1 §10.3.5 DeviceCMYK -> RGB conversion.
 pub(crate) fn cmyk_to_srgb(c: f64, m: f64, y: f64, k: f64) -> [u8; 3] {
+    let c = c.clamp(0.0, 1.0);
+    let m = m.clamp(0.0, 1.0);
+    let y = y.clamp(0.0, 1.0);
+    let k = k.clamp(0.0, 1.0);
     [
         unit_to_u8((1.0 - c) * (1.0 - k)),
         unit_to_u8((1.0 - m) * (1.0 - k)),
@@ -912,18 +898,20 @@ impl PdfFunction {
         }
     }
 
-    /// Evaluate the function on input slice `inputs`.
-    pub(crate) fn eval(&self, inputs: &[f64]) -> Option<Vec<f64>> {
+    /// Evaluate the function on `inputs` into caller-provided buffer `out`,
+    /// returning the number of output values written.
+    pub(crate) fn eval_into(&self, inputs: &[f64], out: &mut [f64]) -> Option<usize> {
         if inputs.iter().any(|x| !x.is_finite()) {
             return None;
         }
         match self {
             Self::Composite(funcs) => {
-                let mut out = Vec::with_capacity(funcs.len());
+                let mut written = 0usize;
                 for f in funcs {
-                    out.extend_from_slice(&f.eval(inputs)?);
+                    let n = f.eval_into(inputs, out.get_mut(written..)?)?;
+                    written += n;
                 }
-                Some(out)
+                Some(written)
             }
             Self::Sampled {
                 domain,
@@ -933,7 +921,7 @@ impl PdfFunction {
                 encode,
                 decode,
                 data,
-            } => eval_sampled(domain, range, size, *bps, encode, decode, data, inputs),
+            } => eval_sampled_into(domain, range, size, *bps, encode, decode, data, inputs, out),
             Self::Exponential {
                 domain,
                 range,
@@ -941,16 +929,17 @@ impl PdfFunction {
                 c1,
                 n,
             } => {
+                let len = c0.len();
+                let dst = out.get_mut(..len)?;
                 let x = inputs
                     .first()?
                     .clamp(domain.0.min(domain.1), domain.0.max(domain.1));
                 let t = x.clamp(0.0, 1.0).powf(*n);
-                let out: Vec<f64> = c0
-                    .iter()
-                    .zip(c1.iter())
-                    .map(|(&a, &b)| a + t * (b - a))
-                    .collect();
-                Some(clamp_range(out, range.as_deref()))
+                for (slot, (&a, &b)) in dst.iter_mut().zip(c0.iter().zip(c1.iter())) {
+                    *slot = a + t * (b - a);
+                }
+                clamp_range_in_place(dst, range.as_deref());
+                Some(len)
             }
             Self::Stitching {
                 domain,
@@ -978,20 +967,21 @@ impl PdfFunction {
                 } else {
                     enc_lo
                 };
-                let out = functions[seg].eval(&[sub_x])?;
-                Some(clamp_range(out, range.as_deref()))
+                let n = functions[seg].eval_into(&[sub_x], out)?;
+                clamp_range_in_place(&mut out[..n], range.as_deref());
+                Some(n)
             }
             Self::PostScript {
                 domain,
                 range,
                 program,
             } => {
-                if inputs.len() < domain.len() {
+                if inputs.len() < domain.len() || out.len() < range.len() {
                     return None;
                 }
-                let mut stack = Vec::with_capacity(16);
+                let mut stack = PsStack::new();
                 for (&x, &(d0, d1)) in inputs.iter().zip(domain.iter()) {
-                    stack.push(PsVal::Num(x.clamp(d0.min(d1), d0.max(d1))));
+                    stack.push(PsVal::Num(x.clamp(d0.min(d1), d0.max(d1))))?;
                 }
                 let mut steps = 0usize;
                 exec_ps_tokens(program, &mut stack, &mut steps)?;
@@ -999,19 +989,18 @@ impl PdfFunction {
                     return None;
                 }
                 let start = stack.len() - range.len();
-                let mut out = Vec::with_capacity(range.len());
-                for (i, val) in stack[start..].iter().enumerate() {
+                for (i, val) in stack.as_slice()[start..].iter().enumerate() {
                     let n = val.as_num()?;
                     let (r0, r1) = range[i];
-                    out.push(n.clamp(r0.min(r1), r0.max(r1)));
+                    out[i] = n.clamp(r0.min(r1), r0.max(r1));
                 }
-                Some(out)
+                Some(range.len())
             }
         }
     }
 }
 
-fn clamp_range(mut vals: Vec<f64>, range: Option<&[(f64, f64)]>) -> Vec<f64> {
+fn clamp_range_in_place(vals: &mut [f64], range: Option<&[(f64, f64)]>) {
     if let Some(r) = range
         && r.len() == vals.len()
     {
@@ -1019,11 +1008,10 @@ fn clamp_range(mut vals: Vec<f64>, range: Option<&[(f64, f64)]>) -> Vec<f64> {
             *v = v.clamp(lo.min(hi), lo.max(hi));
         }
     }
-    vals
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_sampled(
+fn eval_sampled_into(
     domain: &[(f64, f64)],
     range: &[(f64, f64)],
     size: &[usize],
@@ -1032,12 +1020,13 @@ fn eval_sampled(
     decode: &[(f64, f64)],
     data: &[u8],
     inputs: &[f64],
-) -> Option<Vec<f64>> {
+    out: &mut [f64],
+) -> Option<usize> {
     let dims = size.len();
-    if inputs.len() < dims {
+    let channels = range.len();
+    if inputs.len() < dims || out.len() < channels {
         return None;
     }
-    let channels = range.len();
     let bytes_per_sample = usize::from(bps / 8);
     let max_sample = if bps == 8 { 255.0 } else { 65_535.0 };
 
@@ -1066,7 +1055,8 @@ fn eval_sampled(
     }
 
     let corners = 1usize << dims;
-    let mut out = vec![0.0f64; channels];
+    let dst = &mut out[..channels];
+    dst.fill(0.0);
     for mask in 0..corners {
         let mut weight = 1.0f64;
         let mut flat_idx = 0usize;
@@ -1082,7 +1072,7 @@ fn eval_sampled(
         if weight == 0.0 {
             continue;
         }
-        for (ch, acc) in out.iter_mut().enumerate().take(channels) {
+        for (ch, acc) in dst.iter_mut().enumerate() {
             let offset = (flat_idx * channels + ch) * bytes_per_sample;
             let raw_val = if bps == 8 {
                 f64::from(*data.get(offset)?)
@@ -1097,18 +1087,109 @@ fn eval_sampled(
             *acc += weight * val;
         }
     }
-    Some(clamp_range(out, Some(range)))
+    clamp_range_in_place(dst, Some(range));
+    Some(channels)
 }
 
 // ---------------------------------------------------------------------------
 // PostScript Calculator Function (Type 4) tokenizer & bounded VM
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PsOp {
+    If,
+    IfElse,
+    Abs,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Idiv,
+    Mod,
+    Neg,
+    Ceiling,
+    Floor,
+    Round,
+    Truncate,
+    Cvr,
+    Sqrt,
+    Exp,
+    Ln,
+    Log,
+    Sin,
+    Cos,
+    Atan,
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    And,
+    Or,
+    Xor,
+    Not,
+    Bitshift,
+    Pop,
+    Dup,
+    Exch,
+    Copy,
+    Index,
+    Roll,
+}
+
+impl PsOp {
+    fn parse(word: &str) -> Option<Self> {
+        Some(match word {
+            "if" => Self::If,
+            "ifelse" => Self::IfElse,
+            "abs" => Self::Abs,
+            "add" => Self::Add,
+            "sub" => Self::Sub,
+            "mul" => Self::Mul,
+            "div" => Self::Div,
+            "idiv" => Self::Idiv,
+            "mod" => Self::Mod,
+            "neg" => Self::Neg,
+            "ceiling" => Self::Ceiling,
+            "floor" => Self::Floor,
+            "round" => Self::Round,
+            "truncate" | "cvi" => Self::Truncate,
+            "cvr" => Self::Cvr,
+            "sqrt" => Self::Sqrt,
+            "exp" => Self::Exp,
+            "ln" => Self::Ln,
+            "log" => Self::Log,
+            "sin" => Self::Sin,
+            "cos" => Self::Cos,
+            "atan" => Self::Atan,
+            "eq" => Self::Eq,
+            "ne" => Self::Ne,
+            "gt" => Self::Gt,
+            "ge" => Self::Ge,
+            "lt" => Self::Lt,
+            "le" => Self::Le,
+            "and" => Self::And,
+            "or" => Self::Or,
+            "xor" => Self::Xor,
+            "not" => Self::Not,
+            "bitshift" => Self::Bitshift,
+            "pop" => Self::Pop,
+            "dup" => Self::Dup,
+            "exch" => Self::Exch,
+            "copy" => Self::Copy,
+            "index" => Self::Index,
+            "roll" => Self::Roll,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum PsToken {
     Num(f64),
     Bool(bool),
-    Op(String),
+    Op(PsOp),
     Proc(Vec<PsToken>),
 }
 
@@ -1129,6 +1210,53 @@ impl PsVal {
         match self {
             Self::Bool(b) => Some(b),
             Self::Num(_) => None,
+        }
+    }
+}
+
+struct PsStack {
+    data: [PsVal; MAX_PS_STACK],
+    len: usize,
+}
+
+impl PsStack {
+    fn new() -> Self {
+        Self {
+            data: [PsVal::Num(0.0); MAX_PS_STACK],
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn as_slice(&self) -> &[PsVal] {
+        &self.data[..self.len]
+    }
+
+    fn push(&mut self, val: PsVal) -> Option<()> {
+        if self.len >= MAX_PS_STACK {
+            return None;
+        }
+        self.data[self.len] = val;
+        self.len += 1;
+        Some(())
+    }
+
+    fn pop(&mut self) -> Option<PsVal> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        Some(self.data[self.len])
+    }
+
+    fn last(&self) -> Option<PsVal> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.data[self.len - 1])
         }
     }
 }
@@ -1182,7 +1310,7 @@ fn parse_ps_proc(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<Vec<PsTo
                 {
                     out.push(PsToken::Num(n));
                 } else {
-                    out.push(PsToken::Op(word.to_owned()));
+                    out.push(PsToken::Op(PsOp::parse(word)?));
                 }
             }
         }
@@ -1207,21 +1335,19 @@ fn skip_ps_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn exec_ps_tokens(tokens: &[PsToken], stack: &mut Vec<PsVal>, steps: &mut usize) -> Option<()> {
+fn exec_ps_tokens(tokens: &[PsToken], stack: &mut PsStack, steps: &mut usize) -> Option<()> {
     let mut i = 0usize;
     while i < tokens.len() {
         *steps += 1;
-        if *steps > MAX_PS_STEPS || stack.len() > MAX_PS_STACK {
+        if *steps > MAX_PS_STEPS {
             return None;
         }
         match &tokens[i] {
-            PsToken::Num(n) => stack.push(PsVal::Num(*n)),
-            PsToken::Bool(b) => stack.push(PsVal::Bool(*b)),
+            PsToken::Num(n) => stack.push(PsVal::Num(*n))?,
+            PsToken::Bool(b) => stack.push(PsVal::Bool(*b))?,
             PsToken::Proc(p1) => {
                 // Procedures in Type 4 PS functions are only used with `if` or `ifelse`.
-                if let Some(PsToken::Op(op)) = tokens.get(i + 1)
-                    && op == "if"
-                {
+                if matches!(tokens.get(i + 1), Some(PsToken::Op(PsOp::If))) {
                     let cond = stack.pop()?.as_bool()?;
                     i += 2;
                     if cond {
@@ -1229,9 +1355,8 @@ fn exec_ps_tokens(tokens: &[PsToken], stack: &mut Vec<PsVal>, steps: &mut usize)
                     }
                     continue;
                 }
-                if let (Some(PsToken::Proc(p2)), Some(PsToken::Op(op))) =
+                if let (Some(PsToken::Proc(p2)), Some(PsToken::Op(PsOp::IfElse))) =
                     (tokens.get(i + 1), tokens.get(i + 2))
-                    && op == "ifelse"
                 {
                     let cond = stack.pop()?.as_bool()?;
                     i += 3;
@@ -1244,125 +1369,125 @@ fn exec_ps_tokens(tokens: &[PsToken], stack: &mut Vec<PsVal>, steps: &mut usize)
                 }
                 return None;
             }
-            PsToken::Op(op) => exec_ps_op(op, stack)?,
+            PsToken::Op(op) => exec_ps_op(*op, stack)?,
         }
         i += 1;
     }
     Some(())
 }
 
-fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
+fn exec_ps_op(op: PsOp, stack: &mut PsStack) -> Option<()> {
     match op {
         // Arithmetic
-        "abs" => {
+        PsOp::Abs => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a.abs()));
+            stack.push(PsVal::Num(a.abs()))?;
         }
-        "add" => {
+        PsOp::Add => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a + b));
+            stack.push(PsVal::Num(a + b))?;
         }
-        "sub" => {
+        PsOp::Sub => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a - b));
+            stack.push(PsVal::Num(a - b))?;
         }
-        "mul" => {
+        PsOp::Mul => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a * b));
+            stack.push(PsVal::Num(a * b))?;
         }
-        "div" => {
+        PsOp::Div => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
             if b == 0.0 {
                 return None;
             }
-            stack.push(PsVal::Num(a / b));
+            stack.push(PsVal::Num(a / b))?;
         }
-        "idiv" => {
+        PsOp::Idiv => {
             let b = stack.pop()?.as_num()? as i64;
             let a = stack.pop()?.as_num()? as i64;
             let q = a.checked_div(b)?;
-            stack.push(PsVal::Num(q as f64));
+            stack.push(PsVal::Num(q as f64))?;
         }
-        "mod" => {
+        PsOp::Mod => {
             let b = stack.pop()?.as_num()? as i64;
             let a = stack.pop()?.as_num()? as i64;
             let r = a.checked_rem(b)?;
-            stack.push(PsVal::Num(r as f64));
+            stack.push(PsVal::Num(r as f64))?;
         }
-        "neg" => {
+        PsOp::Neg => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(-a));
+            stack.push(PsVal::Num(-a))?;
         }
-        "ceiling" => {
+        PsOp::Ceiling => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a.ceil()));
+            stack.push(PsVal::Num(a.ceil()))?;
         }
-        "floor" => {
+        PsOp::Floor => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a.floor()));
+            stack.push(PsVal::Num(a.floor()))?;
         }
-        "round" => {
+        PsOp::Round => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num((a + 0.5).floor()));
+            stack.push(PsVal::Num((a + 0.5).floor()))?;
         }
-        "truncate" | "cvi" => {
+        PsOp::Truncate => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a.trunc()));
+            stack.push(PsVal::Num(a.trunc()))?;
         }
-        "cvr" => {
+        PsOp::Cvr => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a));
+            stack.push(PsVal::Num(a))?;
         }
-        "sqrt" => {
+        PsOp::Sqrt => {
             let a = stack.pop()?.as_num()?;
             if a < 0.0 {
                 return None;
             }
-            stack.push(PsVal::Num(a.sqrt()));
+            stack.push(PsVal::Num(a.sqrt()))?;
         }
-        "exp" => {
+        PsOp::Exp => {
             let exp = stack.pop()?.as_num()?;
             let base = stack.pop()?.as_num()?;
             let v = base.powf(exp);
             if !v.is_finite() {
                 return None;
             }
-            stack.push(PsVal::Num(v));
+            stack.push(PsVal::Num(v))?;
         }
-        "ln" => {
+        PsOp::Ln => {
             let a = stack.pop()?.as_num()?;
             if a <= 0.0 {
                 return None;
             }
-            stack.push(PsVal::Num(a.ln()));
+            stack.push(PsVal::Num(a.ln()))?;
         }
-        "log" => {
+        PsOp::Log => {
             let a = stack.pop()?.as_num()?;
             if a <= 0.0 {
                 return None;
             }
-            stack.push(PsVal::Num(a.log10()));
+            stack.push(PsVal::Num(a.log10()))?;
         }
-        "sin" => {
+        PsOp::Sin => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a.to_radians().sin()));
+            stack.push(PsVal::Num(a.to_radians().sin()))?;
         }
-        "cos" => {
+        PsOp::Cos => {
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Num(a.to_radians().cos()));
+            stack.push(PsVal::Num(a.to_radians().cos()))?;
         }
-        "atan" => {
+        PsOp::Atan => {
             let den = stack.pop()?.as_num()?;
             let num = stack.pop()?.as_num()?;
             let deg = num.atan2(den).to_degrees().rem_euclid(360.0);
-            stack.push(PsVal::Num(deg));
+            stack.push(PsVal::Num(deg))?;
         }
         // Relational & Boolean
-        "eq" => {
+        PsOp::Eq => {
             let b = stack.pop()?;
             let a = stack.pop()?;
             let eq = match (a, b) {
@@ -1370,9 +1495,9 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
                 (PsVal::Bool(x), PsVal::Bool(y)) => x == y,
                 _ => false,
             };
-            stack.push(PsVal::Bool(eq));
+            stack.push(PsVal::Bool(eq))?;
         }
-        "ne" => {
+        PsOp::Ne => {
             let b = stack.pop()?;
             let a = stack.pop()?;
             let ne = match (a, b) {
@@ -1380,54 +1505,54 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
                 (PsVal::Bool(x), PsVal::Bool(y)) => x != y,
                 _ => true,
             };
-            stack.push(PsVal::Bool(ne));
+            stack.push(PsVal::Bool(ne))?;
         }
-        "gt" => {
+        PsOp::Gt => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Bool(a > b));
+            stack.push(PsVal::Bool(a > b))?;
         }
-        "ge" => {
+        PsOp::Ge => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Bool(a >= b));
+            stack.push(PsVal::Bool(a >= b))?;
         }
-        "lt" => {
+        PsOp::Lt => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Bool(a < b));
+            stack.push(PsVal::Bool(a < b))?;
         }
-        "le" => {
+        PsOp::Le => {
             let b = stack.pop()?.as_num()?;
             let a = stack.pop()?.as_num()?;
-            stack.push(PsVal::Bool(a <= b));
+            stack.push(PsVal::Bool(a <= b))?;
         }
-        "and" => match (stack.pop()?, stack.pop()?) {
-            (PsVal::Bool(b), PsVal::Bool(a)) => stack.push(PsVal::Bool(a && b)),
+        PsOp::And => match (stack.pop()?, stack.pop()?) {
+            (PsVal::Bool(b), PsVal::Bool(a)) => stack.push(PsVal::Bool(a && b))?,
             (PsVal::Num(b), PsVal::Num(a)) => {
-                stack.push(PsVal::Num(((a as i64) & (b as i64)) as f64))
+                stack.push(PsVal::Num(((a as i64) & (b as i64)) as f64))?
             }
             _ => return None,
         },
-        "or" => match (stack.pop()?, stack.pop()?) {
-            (PsVal::Bool(b), PsVal::Bool(a)) => stack.push(PsVal::Bool(a || b)),
+        PsOp::Or => match (stack.pop()?, stack.pop()?) {
+            (PsVal::Bool(b), PsVal::Bool(a)) => stack.push(PsVal::Bool(a || b))?,
             (PsVal::Num(b), PsVal::Num(a)) => {
-                stack.push(PsVal::Num(((a as i64) | (b as i64)) as f64))
+                stack.push(PsVal::Num(((a as i64) | (b as i64)) as f64))?
             }
             _ => return None,
         },
-        "xor" => match (stack.pop()?, stack.pop()?) {
-            (PsVal::Bool(b), PsVal::Bool(a)) => stack.push(PsVal::Bool(a ^ b)),
+        PsOp::Xor => match (stack.pop()?, stack.pop()?) {
+            (PsVal::Bool(b), PsVal::Bool(a)) => stack.push(PsVal::Bool(a ^ b))?,
             (PsVal::Num(b), PsVal::Num(a)) => {
-                stack.push(PsVal::Num(((a as i64) ^ (b as i64)) as f64))
+                stack.push(PsVal::Num(((a as i64) ^ (b as i64)) as f64))?
             }
             _ => return None,
         },
-        "not" => match stack.pop()? {
-            PsVal::Bool(a) => stack.push(PsVal::Bool(!a)),
-            PsVal::Num(a) => stack.push(PsVal::Num((!(a as i64)) as f64)),
+        PsOp::Not => match stack.pop()? {
+            PsVal::Bool(a) => stack.push(PsVal::Bool(!a))?,
+            PsVal::Num(a) => stack.push(PsVal::Num((!(a as i64)) as f64))?,
         },
-        "bitshift" => {
+        PsOp::Bitshift => {
             let shift = stack.pop()?.as_num()? as i32;
             let a = stack.pop()?.as_num()? as i64;
             let res = if shift >= 0 {
@@ -1435,41 +1560,44 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
             } else {
                 ((a as u64).wrapping_shr(shift.unsigned_abs().min(63))) as i64
             };
-            stack.push(PsVal::Num(res as f64));
+            stack.push(PsVal::Num(res as f64))?;
         }
         // Stack manipulation
-        "pop" => {
+        PsOp::Pop => {
             stack.pop()?;
         }
-        "dup" => {
-            let top = *stack.last()?;
-            stack.push(top);
+        PsOp::Dup => {
+            let top = stack.last()?;
+            stack.push(top)?;
         }
-        "exch" => {
+        PsOp::Exch => {
             let b = stack.pop()?;
             let a = stack.pop()?;
-            stack.push(b);
-            stack.push(a);
+            stack.push(b)?;
+            stack.push(a)?;
         }
-        "copy" => {
+        PsOp::Copy => {
             let n = stack.pop()?.as_num()? as isize;
             if n < 0 || (n as usize) > stack.len() || stack.len() + (n as usize) > MAX_PS_STACK {
                 return None;
             }
-            let start = stack.len() - n as usize;
-            let cloned: Vec<PsVal> = stack[start..].to_vec();
-            stack.extend_from_slice(&cloned);
+            let n = n as usize;
+            let start = stack.len() - n;
+            for offset in 0..n {
+                let val = stack.data[start + offset];
+                stack.push(val)?;
+            }
         }
-        "index" => {
+        PsOp::Index => {
             let n = stack.pop()?.as_num()? as isize;
             if n < 0 || (n as usize) >= stack.len() {
                 return None;
             }
             let idx = stack.len() - 1 - n as usize;
-            let val = stack[idx];
-            stack.push(val);
+            let val = stack.data[idx];
+            stack.push(val)?;
         }
-        "roll" => {
+        PsOp::Roll => {
             let j = stack.pop()?.as_num()? as isize;
             let n = stack.pop()?.as_num()? as isize;
             if n < 0 || (n as usize) > stack.len() {
@@ -1479,32 +1607,12 @@ fn exec_ps_op(op: &str, stack: &mut Vec<PsVal>) -> Option<()> {
             if n > 1 {
                 let start = stack.len() - n;
                 let shift = j.rem_euclid(n as isize) as usize;
-                stack[start..].rotate_right(shift);
+                stack.data[start..stack.len].rotate_right(shift);
             }
         }
-        _ => return None,
+        PsOp::If | PsOp::IfElse => return None,
     }
     Some(())
-}
-
-// ---------------------------------------------------------------------------
-// Dictionary helpers
-// ---------------------------------------------------------------------------
-
-fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Dictionary> {
-    match obj {
-        Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        Object::Dictionary(d) => Some(d),
-        _ => None,
-    }
-}
-
-fn resolve_stream<'a>(doc: &'a Document, obj: &'a Object) -> Option<&'a Stream> {
-    match obj {
-        Object::Reference(id) => doc.get_object(*id).and_then(Object::as_stream).ok(),
-        Object::Stream(s) => Some(s),
-        _ => None,
-    }
 }
 
 fn parse_pairs(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Vec<(f64, f64)>> {
@@ -1520,43 +1628,6 @@ fn parse_pairs(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Vec<(f64
             .map(|&[a, b]| (a, b))
             .collect(),
     )
-}
-
-fn read_f64_3(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f64; 3]> {
-    let arr = dict.get_deref(key, doc).and_then(Object::as_array).ok()?;
-    Some([
-        obj_f64(arr.first()?)?,
-        obj_f64(arr.get(1)?)?,
-        obj_f64(arr.get(2)?)?,
-    ])
-}
-
-fn read_f64_4(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f64; 4]> {
-    let arr = dict.get_deref(key, doc).and_then(Object::as_array).ok()?;
-    Some([
-        obj_f64(arr.first()?)?,
-        obj_f64(arr.get(1)?)?,
-        obj_f64(arr.get(2)?)?,
-        obj_f64(arr.get(3)?)?,
-    ])
-}
-
-fn read_f64_9(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f64; 9]> {
-    let arr = dict.get_deref(key, doc).and_then(Object::as_array).ok()?;
-    if arr.len() < 9 {
-        return None;
-    }
-    Some([
-        obj_f64(&arr[0])?,
-        obj_f64(&arr[1])?,
-        obj_f64(&arr[2])?,
-        obj_f64(&arr[3])?,
-        obj_f64(&arr[4])?,
-        obj_f64(&arr[5])?,
-        obj_f64(&arr[6])?,
-        obj_f64(&arr[7])?,
-        obj_f64(&arr[8])?,
-    ])
 }
 
 #[cfg(test)]
@@ -1646,12 +1717,18 @@ mod tests {
         assert!(nan_lab.to_rgb(&[50.0, 0.0, 0.0]).is_some());
 
         // PostScript idiv/mod on i64::MIN / -1 and bitshift on i32::MIN must not panic
-        let mut st = vec![PsVal::Num(-1e30), PsVal::Num(-1.0)];
-        assert!(exec_ps_op("idiv", &mut st).is_none());
-        let mut st = vec![PsVal::Num(-1e30), PsVal::Num(-1.0)];
-        assert!(exec_ps_op("mod", &mut st).is_none());
-        let mut st = vec![PsVal::Num(12345.0), PsVal::Num(-1e20)];
-        assert!(exec_ps_op("bitshift", &mut st).is_some());
+        let mut st = PsStack::new();
+        st.push(PsVal::Num(-1e30));
+        st.push(PsVal::Num(-1.0));
+        assert!(exec_ps_op(PsOp::Idiv, &mut st).is_none());
+        let mut st = PsStack::new();
+        st.push(PsVal::Num(-1e30));
+        st.push(PsVal::Num(-1.0));
+        assert!(exec_ps_op(PsOp::Mod, &mut st).is_none());
+        let mut st = PsStack::new();
+        st.push(PsVal::Num(12345.0));
+        st.push(PsVal::Num(-1e20));
+        assert!(exec_ps_op(PsOp::Bitshift, &mut st).is_some());
 
         let _ = &mut doc;
     }

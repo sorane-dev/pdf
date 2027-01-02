@@ -2,38 +2,32 @@
 
 use super::*;
 
-/// 2D affine matrix `[a, b, c, d, e, f]` matching PDF `cm` / `Tm` convention:
-/// `x' = a*x + c*y + e`, `y' = b*x + d*y + f`.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Mat(pub(super) [f64; 6]);
+/// Scoped font lookup chain that avoids rebuilding parent resource font maps on nested streams.
+#[derive(Clone, Copy)]
+pub(super) struct FontScope<'a, 'b> {
+    map: &'b BTreeMap<Vec<u8>, FontInfo<'a>>,
+    parent: Option<&'b FontScope<'a, 'b>>,
+}
 
-impl Mat {
-    pub(super) const fn identity() -> Self {
-        Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+impl<'a, 'b> FontScope<'a, 'b> {
+    pub(super) fn root(map: &'b BTreeMap<Vec<u8>, FontInfo<'a>>) -> Self {
+        Self { map, parent: None }
     }
 
-    /// Post-multiply `self * other` (matching PDF `other cm` applying `other` in current user space).
-    pub(super) fn mul(self, other: Self) -> Self {
-        let [a1, b1, c1, d1, e1, f1] = self.0;
-        let [a2, b2, c2, d2, e2, f2] = other.0;
-        Self([
-            a1 * a2 + c1 * b2,
-            b1 * a2 + d1 * b2,
-            a1 * c2 + c1 * d2,
-            b1 * c2 + d1 * d2,
-            a1 * e2 + c1 * f2 + e1,
-            b1 * e2 + d1 * f2 + f1,
-        ])
+    pub(super) fn child(
+        map: &'b BTreeMap<Vec<u8>, FontInfo<'a>>,
+        parent: &'b FontScope<'a, 'b>,
+    ) -> Self {
+        Self {
+            map,
+            parent: Some(parent),
+        }
     }
 
-    pub(super) fn apply(self, x: f64, y: f64) -> (f64, f64) {
-        let [a, b, c, d, e, f] = self.0;
-        (a * x + c * y + e, b * x + d * y + f)
-    }
-
-    pub(super) fn scale_mag(self) -> f64 {
-        let [a, b, c, d, _, _] = self.0;
-        ((a.hypot(b) + c.hypot(d)) * 0.5).max(1e-4)
+    pub(super) fn get(&self, key: &[u8]) -> Option<&FontInfo<'a>> {
+        self.map
+            .get(key)
+            .or_else(|| self.parent.and_then(|p| p.get(key)))
     }
 }
 
@@ -56,14 +50,6 @@ pub(super) struct GraphicsState {
     pub(super) stroke_alpha: f64,
     pub(super) blend_mode: Option<&'static str>,
     pub(super) smask_id: Option<String>,
-    #[allow(dead_code)]
-    pub(super) overprint_fill: bool,
-    #[allow(dead_code)]
-    pub(super) overprint_stroke: bool,
-    #[allow(dead_code)]
-    pub(super) overprint_mode: i64,
-    #[allow(dead_code)]
-    pub(super) black_pt_comp: bool,
     pub(super) font_key: Vec<u8>,
     pub(super) font_size: f64,
     pub(super) char_spacing: f64,
@@ -96,10 +82,6 @@ impl Default for GraphicsState {
             stroke_alpha: 1.0,
             blend_mode: None,
             smask_id: None,
-            overprint_fill: false,
-            overprint_stroke: false,
-            overprint_mode: 0,
-            black_pt_comp: false,
             font_key: Vec::new(),
             font_size: 12.0,
             char_spacing: 0.0,
@@ -316,8 +298,9 @@ pub(super) fn default_cs_rgb(cs: &PdfColorSpace) -> [u8; 3] {
     match cs {
         PdfColorSpace::Separation { .. } => cs.to_rgb(&[1.0]).unwrap_or([0, 0, 0]),
         PdfColorSpace::DeviceN { num_components, .. } => {
-            let ones = vec![1.0; *num_components];
-            cs.to_rgb(&ones).unwrap_or([0, 0, 0])
+            let ones = [1.0f64; 16];
+            let n = (*num_components).min(ones.len());
+            cs.to_rgb(&ones[..n]).unwrap_or([0, 0, 0])
         }
         PdfColorSpace::Indexed { palette_rgb } => palette_rgb.first().copied().unwrap_or([0, 0, 0]),
         _ => [0, 0, 0],
@@ -365,36 +348,31 @@ pub(super) fn resolve_blend_mode_class(bm_obj: &Object) -> Option<&'static str> 
     }
 }
 
-pub(super) fn operands_rgb(args: &[Object]) -> Option<[u8; 3]> {
-    Some([
-        unit_to_u8(arg_f64(args, 0)?),
-        unit_to_u8(arg_f64(args, 1)?),
-        unit_to_u8(arg_f64(args, 2)?),
-    ])
-}
-
-pub(super) fn operands_cmyk(args: &[Object]) -> Option<[u8; 3]> {
-    let c = arg_f64(args, 0)?.clamp(0.0, 1.0);
-    let m = arg_f64(args, 1)?.clamp(0.0, 1.0);
-    let y = arg_f64(args, 2)?.clamp(0.0, 1.0);
-    let k = arg_f64(args, 3)?.clamp(0.0, 1.0);
-    Some(cmyk_to_srgb(c, m, y, k))
-}
-
+/// Convert a PDF numeric color array (1-component Gray, 3-component RGB, or 4-component CMYK) to sRGB
+/// without heap allocation.
 pub(super) fn operands_auto_color(args: &[Object]) -> Option<[u8; 3]> {
-    let nums: Vec<f64> = args.iter().filter_map(obj_f64).collect();
-    match nums.as_slice() {
-        [g] => {
-            let c = unit_to_u8(*g);
+    let mut nums = [0.0f64; 4];
+    let mut count = 0usize;
+    for obj in args {
+        if let Some(v) = obj_f64(obj) {
+            if count >= 4 {
+                return None;
+            }
+            nums[count] = v;
+            count += 1;
+        }
+    }
+    match count {
+        1 => {
+            let c = unit_to_u8(nums[0]);
             Some([c, c, c])
         }
-        [r, g, b] => Some([unit_to_u8(*r), unit_to_u8(*g), unit_to_u8(*b)]),
-        [c, m, y, k] => Some(cmyk_to_srgb(
-            c.clamp(0.0, 1.0),
-            m.clamp(0.0, 1.0),
-            y.clamp(0.0, 1.0),
-            k.clamp(0.0, 1.0),
-        )),
+        3 => Some([
+            unit_to_u8(nums[0]),
+            unit_to_u8(nums[1]),
+            unit_to_u8(nums[2]),
+        ]),
+        4 => Some(cmyk_to_srgb(nums[0], nums[1], nums[2], nums[3])),
         _ => None,
     }
 }

@@ -17,20 +17,6 @@ pub(crate) struct PageGeometry {
     pub(super) page_to_svg: Mat,
 }
 
-/// Convert a PDF color array (1-component Gray, 3-component RGB, or 4-component CMYK) to sRGB.
-pub(super) fn parse_color_array(arr: &[Object]) -> Option<[u8; 3]> {
-    let vals: Vec<f64> = arr.iter().filter_map(obj_f64).collect();
-    match vals.as_slice() {
-        [g] => {
-            let v = unit_to_u8(*g);
-            Some([v, v, v])
-        }
-        [r, g, b] => Some([unit_to_u8(*r), unit_to_u8(*g), unit_to_u8(*b)]),
-        [c, m, y, k] => Some(cmyk_to_srgb(*c, *m, *y, *k)),
-        _ => None,
-    }
-}
-
 /// Parse font size and fill RGB color from an AcroForm `/DA` (Default Appearance) string
 /// (e.g. `"/Helv 11 Tf 0.1 0.2 0.8 rg"` or `"0 g /F1 9 Tf"`).
 pub(super) fn parse_da_style(da: &str) -> (Option<f64>, [u8; 3]) {
@@ -256,6 +242,7 @@ impl<'a> PageRenderer<'a, '_> {
         &mut self,
         page_id: ObjectId,
         page_resources: Option<&'a Dictionary>,
+        page_fonts: FontScope<'a, '_>,
         page_id_to_num: &BTreeMap<ObjectId, u32>,
     ) {
         let Ok(page_dict) = self.doc.get_dictionary(page_id) else {
@@ -267,14 +254,17 @@ impl<'a> PageRenderer<'a, '_> {
         else {
             return;
         };
-        let acroform_dr = self
+        let acroform = self
             .doc
             .catalog()
             .ok()
             .and_then(|c| c.get_deref(b"AcroForm", self.doc).ok())
-            .and_then(|o| o.as_dict().ok())
+            .and_then(|o| o.as_dict().ok());
+        let acroform_dr = acroform
             .and_then(|af| af.get_deref(b"DR", self.doc).ok())
             .and_then(|o| o.as_dict().ok());
+        let mut acroform_fonts_cache: Option<BTreeMap<Vec<u8>, FontInfo<'a>>> = None;
+
         for annot_ref in annots.iter().take(MAX_ANNOTS_PER_PAGE) {
             let Ok(annot_dict) = self
                 .doc
@@ -290,7 +280,10 @@ impl<'a> PageRenderer<'a, '_> {
             }
             // Skip Hidden (bit 2 = 0x02) or NoView (bit 6 = 0x20) annotations, and unknown subtypes
             // with Invisible (bit 1 = 0x01) set (ISO 32000-1 Table 165).
-            let flags = annot_dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
+            let flags = annot_dict
+                .get_deref(b"F", self.doc)
+                .and_then(Object::as_i64)
+                .unwrap_or(0);
             if (flags & 0x02) != 0 || (flags & 0x20) != 0 {
                 continue;
             }
@@ -407,22 +400,33 @@ impl<'a> PageRenderer<'a, '_> {
                 self.push_clip_rect(x_min, y_min, x_max, y_max);
                 let map_to_rect = Mat([sx, 0.0, 0.0, sy, x_min - tx_min * sx, y_min - ty_min * sy]);
                 self.state.ctm = map_to_rect.mul(ap_matrix);
-                let ap_res = ap_stream
+                let own_res = ap_stream
                     .dict
                     .get_deref(b"Resources", self.doc)
                     .and_then(Object::as_dict)
-                    .ok()
-                    .or(acroform_dr)
-                    .or(page_resources);
-                let ap_fonts = build_font_map(self.doc, ap_res);
+                    .ok();
+                let ap_res = own_res.or(acroform_dr).or(page_resources);
                 if let Some(bytes) =
                     self.decompress_stream_with_budget(ap_stream, None, MAX_PAGE_CONTENT_BYTES)
                 {
-                    self.run_stream(&bytes, ap_res, &ap_fonts, 1);
+                    if let Some(own) = own_res {
+                        self.run_stream_with_own_res(&bytes, Some(own), ap_res, page_fonts, 1);
+                    } else if let Some(dr) = acroform_dr {
+                        let dr_fonts = acroform_fonts_cache
+                            .get_or_insert_with(|| build_font_map(self.doc, Some(dr)));
+                        if dr_fonts.is_empty() {
+                            self.run_stream(&bytes, ap_res, page_fonts, 1);
+                        } else {
+                            let scope = FontScope::child(dr_fonts, &page_fonts);
+                            self.run_stream(&bytes, ap_res, scope, 1);
+                        }
+                    } else {
+                        self.run_stream(&bytes, ap_res, page_fonts, 1);
+                    }
                 }
                 self.state = saved;
             } else if let Some(sub) = subtype {
-                self.render_synthesized_annotation(annot_dict, sub, rx0, ry0, rx1, ry1);
+                self.render_synthesized_annotation(annot_dict, acroform, sub, rx0, ry0, rx1, ry1);
             }
 
             if subtype == Some(b"Link") {
@@ -433,7 +437,7 @@ impl<'a> PageRenderer<'a, '_> {
 
     /// Emit a Strict-CSP-safe SVG `<a>` overlay for `/Subtype /Link` (internal `#pdf-page-N`
     /// destinations and allowlisted `https:`/`http:`/`mailto:` URIs only).
-    pub(super) fn emit_link_annotation(
+    fn emit_link_annotation(
         &mut self,
         annot_dict: &Dictionary,
         rx0: f64,
@@ -480,30 +484,37 @@ impl<'a> PageRenderer<'a, '_> {
             self.geom.page_to_svg.apply(rx1, ry1),
             self.geom.page_to_svg.apply(rx0, ry1),
         );
-        let pts = format!(
-            "{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}",
-            p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
-        );
 
         if let Some(pnum) = internal_page {
             let _ = writeln!(
                 self.body,
-                r##"<a href="#pdf-page-{pnum}"><polygon points="{pts}" fill="transparent"/></a>"##
+                r##"<a href="#pdf-page-{pnum}"><polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="transparent"/></a>"##,
+                p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
             );
         } else if let Some(uri) = external_uri {
             let _ = writeln!(
                 self.body,
-                r#"<a href="{}" target="_blank" rel="noopener noreferrer"><polygon points="{pts}" fill="transparent"/></a>"#,
-                escape_xml(&uri)
+                r#"<a href="{}" target="_blank" rel="noopener noreferrer"><polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="transparent"/></a>"#,
+                escape_xml(&uri),
+                p0.0,
+                p0.1,
+                p1.0,
+                p1.1,
+                p2.0,
+                p2.1,
+                p3.0,
+                p3.1
             );
         }
     }
 
     /// Synthesize a visual representation for standard annotations lacking an `/AP /N` stream
     /// (`/Highlight`, `/Underline`, `/StrikeOut`, `/Square`, `/Circle`, `/FreeText`, `/Widget`).
-    pub(super) fn render_synthesized_annotation(
+    #[allow(clippy::too_many_arguments)]
+    fn render_synthesized_annotation(
         &mut self,
         annot_dict: &Dictionary,
+        acroform: Option<&Dictionary>,
         subtype: &[u8],
         rx0: f64,
         ry0: f64,
@@ -515,7 +526,7 @@ impl<'a> PageRenderer<'a, '_> {
                 .get_deref(key, self.doc)
                 .and_then(Object::as_array)
                 .ok()?;
-            parse_color_array(arr)
+            operands_auto_color(arr)
         };
 
         let min_x = rx0.min(rx1);
@@ -574,31 +585,30 @@ impl<'a> PageRenderer<'a, '_> {
                 );
             }
             b"Square" => {
-                let stroke = color_rgb(b"C")
-                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
-                    .unwrap_or_else(|| "rgb(0,0,0)".to_owned());
-                let fill = color_rgb(b"IC")
-                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
-                    .unwrap_or_else(|| "none".to_owned());
+                let [sr, sg, sb] = color_rgb(b"C").unwrap_or([0, 0, 0]);
                 let (p0, p1, p2, p3) = (
                     self.geom.page_to_svg.apply(min_x, min_y),
                     self.geom.page_to_svg.apply(max_x, min_y),
                     self.geom.page_to_svg.apply(max_x, max_y),
                     self.geom.page_to_svg.apply(min_x, max_y),
                 );
+                let _ = write!(
+                    self.body,
+                    r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill=""#,
+                    p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                );
+                if let Some([fr, fg, fb]) = color_rgb(b"IC") {
+                    let _ = write!(self.body, "rgb({fr},{fg},{fb})");
+                } else {
+                    self.body.push_str("none");
+                }
                 let _ = writeln!(
                     self.body,
-                    r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{fill}" stroke="{stroke}" stroke-width="1.00"/>"#,
-                    p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
+                    r#"" stroke="rgb({sr},{sg},{sb})" stroke-width="1.00"/>"#
                 );
             }
             b"Circle" => {
-                let stroke = color_rgb(b"C")
-                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
-                    .unwrap_or_else(|| "rgb(0,0,0)".to_owned());
-                let fill = color_rgb(b"IC")
-                    .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
-                    .unwrap_or_else(|| "none".to_owned());
+                let [sr, sg, sb] = color_rgb(b"C").unwrap_or([0, 0, 0]);
                 let c = self
                     .geom
                     .page_to_svg
@@ -607,10 +617,19 @@ impl<'a> PageRenderer<'a, '_> {
                 let ey = self.geom.page_to_svg.apply((min_x + max_x) * 0.5, max_y);
                 let rx = (ex.0 - c.0).hypot(ex.1 - c.1).max(0.5);
                 let ry = (ey.0 - c.0).hypot(ey.1 - c.1).max(0.5);
+                let _ = write!(
+                    self.body,
+                    r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{rx:.2}" ry="{ry:.2}" fill=""#,
+                    c.0, c.1
+                );
+                if let Some([fr, fg, fb]) = color_rgb(b"IC") {
+                    let _ = write!(self.body, "rgb({fr},{fg},{fb})");
+                } else {
+                    self.body.push_str("none");
+                }
                 let _ = writeln!(
                     self.body,
-                    r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{rx:.2}" ry="{ry:.2}" fill="{fill}" stroke="{stroke}" stroke-width="1.00"/>"#,
-                    c.0, c.1
+                    r#"" stroke="rgb({sr},{sg},{sb})" stroke-width="1.00"/>"#
                 );
             }
             b"FreeText" => {
@@ -650,12 +669,6 @@ impl<'a> PageRenderer<'a, '_> {
                     .get_deref(b"Parent", self.doc)
                     .and_then(Object::as_dict)
                     .ok();
-                let acroform = self
-                    .doc
-                    .catalog()
-                    .ok()
-                    .and_then(|c| c.get_deref(b"AcroForm", self.doc).ok())
-                    .and_then(|o| o.as_dict().ok());
                 let inherited_field = |key: &[u8]| {
                     annot_dict
                         .get_deref(key, self.doc)
@@ -685,11 +698,11 @@ impl<'a> PageRenderer<'a, '_> {
                 let bg_rgb = mk
                     .and_then(|m| m.get_deref(b"BG", self.doc).ok())
                     .and_then(|o| o.as_array().ok())
-                    .and_then(|a| parse_color_array(a));
+                    .and_then(|a| operands_auto_color(a));
                 let bc_rgb = mk
                     .and_then(|m| m.get_deref(b"BC", self.doc).ok())
                     .and_then(|o| o.as_array().ok())
-                    .and_then(|a| parse_color_array(a));
+                    .and_then(|a| operands_auto_color(a));
                 let border_w = annot_dict
                     .get_deref(b"BS", self.doc)
                     .and_then(Object::as_dict)
@@ -710,15 +723,21 @@ impl<'a> PageRenderer<'a, '_> {
                     let rx = ((max_x - min_x) * 0.5).max(1.0);
                     let ry = ((max_y - min_y) * 0.5).max(1.0);
                     let center = self.geom.page_to_svg.apply(cx, cy);
-                    let fill_attr = bg_rgb
-                        .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
-                        .unwrap_or_else(|| "none".to_owned());
                     let [sr, sg, sb] = bc_rgb.unwrap_or([71, 85, 105]);
                     let sw = border_w.max(0.75);
+                    let _ = write!(
+                        self.body,
+                        r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{rx:.2}" ry="{ry:.2}" fill=""#,
+                        center.0, center.1
+                    );
+                    if let Some([r, g, b]) = bg_rgb {
+                        let _ = write!(self.body, "rgb({r},{g},{b})");
+                    } else {
+                        self.body.push_str("none");
+                    }
                     let _ = writeln!(
                         self.body,
-                        r#"<ellipse cx="{:.2}" cy="{:.2}" rx="{:.2}" ry="{:.2}" fill="{fill_attr}" stroke="rgb({sr},{sg},{sb})" stroke-width="{sw:.2}"/>"#,
-                        center.0, center.1, rx, ry
+                        r#"" stroke="rgb({sr},{sg},{sb})" stroke-width="{sw:.2}"/>"#
                     );
                 } else if bg_rgb.is_some() || bc_rgb.is_some() || is_pushbutton {
                     let (p0, p1, p2, p3) = (
@@ -727,22 +746,29 @@ impl<'a> PageRenderer<'a, '_> {
                         self.geom.page_to_svg.apply(max_x, max_y),
                         self.geom.page_to_svg.apply(min_x, max_y),
                     );
-                    let fill_attr = bg_rgb
-                        .or_else(|| is_pushbutton.then_some([226, 232, 240]))
-                        .map(|[r, g, b]| format!("rgb({r},{g},{b})"))
-                        .unwrap_or_else(|| "none".to_owned());
-                    let stroke_attr = bc_rgb
+                    let eff_bg = bg_rgb.or_else(|| is_pushbutton.then_some([226, 232, 240]));
+                    let eff_bc = bc_rgb
                         .or_else(|| is_pushbutton.then_some([100, 116, 139]))
-                        .filter(|_| border_w > 0.0)
-                        .map(|[r, g, b]| {
-                            format!(r#"rgb({r},{g},{b})" stroke-width="{border_w:.2}"#)
-                        })
-                        .unwrap_or_else(|| "none".to_owned());
-                    let _ = writeln!(
+                        .filter(|_| border_w > 0.0);
+                    let _ = write!(
                         self.body,
-                        r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill="{fill_attr}" stroke="{stroke_attr}"/>"#,
+                        r#"<polygon points="{:.2},{:.2} {:.2},{:.2} {:.2},{:.2} {:.2},{:.2}" fill=""#,
                         p0.0, p0.1, p1.0, p1.1, p2.0, p2.1, p3.0, p3.1
                     );
+                    if let Some([r, g, b]) = eff_bg {
+                        let _ = write!(self.body, "rgb({r},{g},{b})");
+                    } else {
+                        self.body.push_str("none");
+                    }
+                    if let Some([r, g, b]) = eff_bc {
+                        let _ = writeln!(
+                            self.body,
+                            r#"" stroke="rgb({r},{g},{b})" stroke-width="{border_w:.2}"/>"#
+                        );
+                    } else {
+                        self.body.push_str(r#"" stroke="none"/>"#);
+                        self.body.push('\n');
+                    }
                 }
 
                 let [tr, tg, tb] = da_rgb;

@@ -10,6 +10,8 @@
 
 use std::fmt::Write as _;
 
+use crate::util::{Mat, read_i16_be, read_u16_be, read_u32_be};
+
 const MAX_GLYPH_POINTS: usize = 8192;
 const MAX_COMPOSITE_DEPTH: usize = 8;
 const MAX_COMPOSITE_COMPONENTS: usize = 64;
@@ -82,7 +84,10 @@ pub(crate) struct TtfFont<'a> {
     loca: &'a [u8],
     glyf: &'a [u8],
     hmtx: &'a [u8],
-    cmap: Option<&'a [u8]>,
+    /// Pre-resolved `cmap` subtables ordered by Unicode preference `(3,10), (0,4), (3,1), (0,3), (0,1), (1,0)`.
+    unicode_cmaps: Vec<&'a [u8]>,
+    /// Pre-resolved `cmap` subtables for single-byte fallback `(symbol_f000_prefix, subtable)`.
+    simple_cmaps: Vec<(bool, &'a [u8])>,
 }
 
 impl<'a> TtfFont<'a> {
@@ -115,6 +120,29 @@ impl<'a> TtfFont<'a> {
         }
         let num_hmetrics = usize::from(u16::from_be_bytes([hhea[34], hhea[35]]));
 
+        let mut unicode_cmaps = Vec::new();
+        let mut simple_cmaps = Vec::new();
+        if let Some(cmap) = cmap {
+            for &(pid, eid) in &[(3, 10), (0, 4), (3, 1), (0, 3), (0, 1), (1, 0)] {
+                collect_cmap_subtables(cmap, pid, eid, &mut unicode_cmaps);
+            }
+            let mut sym = Vec::new();
+            collect_cmap_subtables(cmap, 3, 0, &mut sym);
+            for &sub in &sym {
+                simple_cmaps.push((true, sub));
+            }
+            for &sub in &sym {
+                simple_cmaps.push((false, sub));
+            }
+            for &(pid, eid) in &[(1, 0), (3, 1)] {
+                let mut subs = Vec::new();
+                collect_cmap_subtables(cmap, pid, eid, &mut subs);
+                for sub in subs {
+                    simple_cmaps.push((false, sub));
+                }
+            }
+        }
+
         Some(Self {
             units_per_em: f64::from(units_per_em),
             index_to_loc_format,
@@ -123,23 +151,18 @@ impl<'a> TtfFont<'a> {
             loca,
             glyf,
             hmtx,
-            cmap,
+            unicode_cmaps,
+            simple_cmaps,
         })
     }
 
     /// Map a Unicode scalar value to a GID via the embedded `cmap` table (Format 12 / Format 4 / Format 6 / Format 0).
     pub(crate) fn lookup_unicode_gid(&self, ch: char) -> Option<usize> {
-        let cmap = self.cmap?;
         let cp = ch as u32;
-        // Prefer (3, 10) / (0, 4) Format 12, then (3, 1) / (0, 3) Format 4, then (1, 0) Format 0/6
-        if let Some(gid) = lookup_cmap_platform(cmap, 3, 10, cp)
-            .or_else(|| lookup_cmap_platform(cmap, 0, 4, cp))
-            .or_else(|| lookup_cmap_platform(cmap, 3, 1, cp))
-            .or_else(|| lookup_cmap_platform(cmap, 0, 3, cp))
-            .or_else(|| lookup_cmap_platform(cmap, 0, 1, cp))
-            .or_else(|| lookup_cmap_platform(cmap, 1, 0, cp))
-        {
-            return (gid < self.num_glyphs).then_some(gid);
+        for &sub in &self.unicode_cmaps {
+            if let Some(gid) = lookup_cmap_subtable(sub, cp) {
+                return (gid < self.num_glyphs).then_some(gid);
+            }
         }
         None
     }
@@ -147,13 +170,14 @@ impl<'a> TtfFont<'a> {
     /// Map a single-byte PDF character code (e.g. from a Symbol TrueType font `(3, 0)` or Mac `(1, 0)`)
     /// to a GID.
     pub(crate) fn lookup_simple_code_gid(&self, byte: u8) -> Option<usize> {
-        let cmap = self.cmap?;
         let code = u32::from(byte);
-        let gid = lookup_cmap_platform(cmap, 3, 0, 0xF000 | code)
-            .or_else(|| lookup_cmap_platform(cmap, 3, 0, code))
-            .or_else(|| lookup_cmap_platform(cmap, 1, 0, code))
-            .or_else(|| lookup_cmap_platform(cmap, 3, 1, code))?;
-        (gid < self.num_glyphs).then_some(gid)
+        for &(symbol_prefix, sub) in &self.simple_cmaps {
+            let cp = if symbol_prefix { 0xF000 | code } else { code };
+            if let Some(gid) = lookup_cmap_subtable(sub, cp) {
+                return (gid < self.num_glyphs).then_some(gid);
+            }
+        }
+        None
     }
 
     /// Horizontal advance width in 1000-unit em space for `gid`.
@@ -311,7 +335,7 @@ impl<'a> TtfFont<'a> {
 
             // Combine parent_mat * [a, b, c, d, dx, dy]
             let local = [a, b, c, d, dx, dy];
-            let combined = mul_mat6(parent_mat, local);
+            let combined = Mat(parent_mat).mul(Mat(local)).0;
             if comp_gid < self.num_glyphs {
                 let _ = self.emit_glyph_into(comp_gid, combined, depth + 1, out);
             }
@@ -514,32 +538,32 @@ fn find_table<'a>(data: &'a [u8], tables: &[TableRecord], tag: &[u8; 4]) -> Opti
     data.get(rec.offset..end)
 }
 
-fn lookup_cmap_platform(
-    cmap: &[u8],
+fn collect_cmap_subtables<'a>(
+    cmap: &'a [u8],
     platform_id: u16,
     encoding_id: u16,
-    codepoint: u32,
-) -> Option<usize> {
-    if cmap.len() < 4 {
-        return None;
-    }
-    let num_tables = usize::from(read_u16_be(cmap, 2)?);
+    out: &mut Vec<&'a [u8]>,
+) {
+    let Some(num_tables) = read_u16_be(cmap, 2).map(usize::from) else {
+        return;
+    };
     if num_tables > 64 {
-        return None;
+        return;
     }
     for i in 0..num_tables {
         let rec_off = 4 + i * 8;
-        let pid = read_u16_be(cmap, rec_off)?;
-        let eid = read_u16_be(cmap, rec_off + 2)?;
-        if pid == platform_id && eid == encoding_id {
-            let sub_off = read_u32_be(cmap, rec_off + 4)? as usize;
-            let sub = cmap.get(sub_off..)?;
-            if let Some(gid) = lookup_cmap_subtable(sub, codepoint) {
-                return Some(gid);
-            }
+        let (Some(pid), Some(eid)) = (read_u16_be(cmap, rec_off), read_u16_be(cmap, rec_off + 2))
+        else {
+            break;
+        };
+        if pid == platform_id
+            && eid == encoding_id
+            && let Some(sub_off) = read_u32_be(cmap, rec_off + 4).map(|v| v as usize)
+            && let Some(sub) = cmap.get(sub_off..)
+        {
+            out.push(sub);
         }
     }
-    None
 }
 
 fn lookup_cmap_subtable(sub: &[u8], codepoint: u32) -> Option<usize> {
@@ -569,32 +593,41 @@ fn lookup_cmap_subtable(sub: &[u8], codepoint: u32) -> Option<usize> {
             if range_base + seg_count_x2 > sub.len() {
                 return None;
             }
-            for i in 0..seg_count {
-                let end_code = read_u16_be(sub, end_base + i * 2)?;
+            // Binary search for the first segment with endCode >= cp (ISO/IEC 14496-22 §5.2.1.3.3).
+            let mut lo = 0usize;
+            let mut hi = seg_count;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let end_code = read_u16_be(sub, end_base + mid * 2)?;
                 if cp > end_code {
-                    continue;
-                }
-                let start_code = read_u16_be(sub, start_base + i * 2)?;
-                if cp < start_code {
-                    return None;
-                }
-                let id_delta = read_i16_be(sub, delta_base + i * 2)?;
-                let ro_off = range_base + i * 2;
-                let id_range_offset = usize::from(read_u16_be(sub, ro_off)?);
-                let gid = if id_range_offset == 0 {
-                    cp.wrapping_add(id_delta as u16)
+                    lo = mid + 1;
                 } else {
-                    let glyph_off = ro_off + id_range_offset + usize::from(cp - start_code) * 2;
-                    let raw = read_u16_be(sub, glyph_off)?;
-                    if raw == 0 {
-                        0
-                    } else {
-                        raw.wrapping_add(id_delta as u16)
-                    }
-                };
-                return (gid != 0).then_some(usize::from(gid));
+                    hi = mid;
+                }
             }
-            None
+            if lo >= seg_count {
+                return None;
+            }
+            let i = lo;
+            let start_code = read_u16_be(sub, start_base + i * 2)?;
+            if cp < start_code {
+                return None;
+            }
+            let id_delta = read_i16_be(sub, delta_base + i * 2)?;
+            let ro_off = range_base + i * 2;
+            let id_range_offset = usize::from(read_u16_be(sub, ro_off)?);
+            let gid = if id_range_offset == 0 {
+                cp.wrapping_add(id_delta as u16)
+            } else {
+                let glyph_off = ro_off + id_range_offset + usize::from(cp - start_code) * 2;
+                let raw = read_u16_be(sub, glyph_off)?;
+                if raw == 0 {
+                    0
+                } else {
+                    raw.wrapping_add(id_delta as u16)
+                }
+            };
+            (gid != 0).then_some(usize::from(gid))
         }
         6 => {
             if codepoint > 0xFFFF || sub.len() < 10 {
@@ -639,35 +672,6 @@ fn lookup_cmap_subtable(sub: &[u8], codepoint: u32) -> Option<usize> {
         }
         _ => None,
     }
-}
-
-fn mul_mat6(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
-    [
-        m1[0] * m2[0] + m1[2] * m2[1],
-        m1[1] * m2[0] + m1[3] * m2[1],
-        m1[0] * m2[2] + m1[2] * m2[3],
-        m1[1] * m2[2] + m1[3] * m2[3],
-        m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
-        m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
-    ]
-}
-
-fn read_u16_be(data: &[u8], off: usize) -> Option<u16> {
-    let end = off.checked_add(2)?;
-    let b = data.get(off..end)?;
-    Some(u16::from_be_bytes([b[0], b[1]]))
-}
-
-fn read_i16_be(data: &[u8], off: usize) -> Option<i16> {
-    let end = off.checked_add(2)?;
-    let b = data.get(off..end)?;
-    Some(i16::from_be_bytes([b[0], b[1]]))
-}
-
-fn read_u32_be(data: &[u8], off: usize) -> Option<u32> {
-    let end = off.checked_add(4)?;
-    let b = data.get(off..end)?;
-    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 #[cfg(test)]

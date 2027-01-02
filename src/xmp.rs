@@ -117,27 +117,41 @@ fn extract_xmp_container_or_scalar(xml: &str, prop: &str) -> Option<String> {
 }
 
 fn extract_element_inner<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
+    let bytes = xml.as_bytes();
+    let tag_bytes = tag.as_bytes();
     let mut search_from = 0usize;
-    while let Some(rel_start) = xml[search_from..].find(&open_prefix) {
-        let start = search_from + rel_start;
-        let after_name = start + open_prefix.len();
-        let next_byte = xml.as_bytes().get(after_name).copied();
+    while let Some(rel_lt) = xml[search_from..].find('<') {
+        let start = search_from + rel_lt;
+        let name_start = start + 1;
+        let after_name = name_start + tag_bytes.len();
+        if bytes.get(name_start..after_name) != Some(tag_bytes) {
+            search_from = name_start;
+            continue;
+        }
+        let next_byte = bytes.get(after_name).copied();
         if !matches!(next_byte, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
             search_from = after_name;
             continue;
         }
         let gt_rel = xml[after_name..].find('>')?;
         let gt_pos = after_name + gt_rel;
-        if xml.as_bytes().get(gt_pos.saturating_sub(1)) == Some(&b'/') {
+        if bytes.get(gt_pos.saturating_sub(1)) == Some(&b'/') {
             // Self-closing tag: empty
             search_from = gt_pos + 1;
             continue;
         }
         let body_start = gt_pos + 1;
-        let close_rel = xml[body_start..].find(&close_tag)?;
-        return Some(&xml[body_start..body_start + close_rel]);
+        let mut close_search = body_start;
+        while let Some(rel_close) = xml[close_search..].find("</") {
+            let close_pos = close_search + rel_close;
+            let c_name = close_pos + 2;
+            let c_end = c_name + tag_bytes.len();
+            if bytes.get(c_name..c_end) == Some(tag_bytes) && bytes.get(c_end) == Some(&b'>') {
+                return Some(&xml[body_start..close_pos]);
+            }
+            close_search = c_name;
+        }
+        return None;
     }
     None
 }
@@ -151,6 +165,11 @@ fn extract_all_rdf_li(fragment: &str) -> Vec<String> {
         };
         let open = pos + rel_open;
         let after = open + "<rdf:li".len();
+        let next_byte = fragment.as_bytes().get(after).copied();
+        if !matches!(next_byte, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            pos = after;
+            continue;
+        }
         let Some(gt_rel) = fragment[after..].find('>') else {
             break;
         };

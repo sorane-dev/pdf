@@ -11,6 +11,10 @@ function resolveVariant(variant) {
   return name;
 }
 
+function isNodeFileUrl(url) {
+  return url.protocol === "file:" && typeof process !== "undefined" && Boolean(process.versions?.node);
+}
+
 function toBytes(input) {
   if (input instanceof Uint8Array) return input;
   if (input instanceof ArrayBuffer) return new Uint8Array(input);
@@ -32,6 +36,13 @@ function toDerArray(items) {
 function serializeOptionalJson(value) {
   if (value === undefined || value === null) return undefined;
   return typeof value === "string" ? value : JSON.stringify(value);
+}
+
+function requireFullExport(mod, exportName, apiName) {
+  if (typeof mod[exportName] !== "function") {
+    throw new Error(`${apiName} requires the @sorane/pdf "full" variant`);
+  }
+  return mod[exportName];
 }
 
 const SHA384_SRI_RE = /^sha384-[A-Za-z0-9+/]{64}$/;
@@ -84,7 +95,7 @@ async function readManifestIntegrity(manifestUrl, key) {
   let pending = manifestCache.get(url.href);
   if (!pending) {
     pending = (async () => {
-      if (url.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
+      if (isNodeFileUrl(url)) {
         const { readFile } = await import("node:fs/promises");
         return JSON.parse(await readFile(url, "utf8"));
       }
@@ -138,6 +149,16 @@ async function resolveExpectedIntegrity(options, variant) {
   return readManifestIntegrity(manifestTarget, key);
 }
 
+async function initFromBytes(mod, bytes, expectedSri, label) {
+  if (expectedSri) {
+    await verifyBytesSha384(bytes, expectedSri, label);
+    const compiled = await WebAssembly.compile(bytes);
+    await mod.default({ module_or_path: compiled });
+  } else {
+    await mod.default({ module_or_path: bytes });
+  }
+}
+
 /**
  * Initialize and cache the `@sorane/pdf` WebAssembly module.
  * Works in both browsers (`fetch`) and Node.js (`file://`).
@@ -162,28 +183,14 @@ export async function initPdf(options = {}) {
       await mod.default({ module_or_path: options.wasmModule });
     } else if (options.wasmBytes) {
       const expectedSri = await resolveExpectedIntegrity(options, variant);
-      const bytes = toBytes(options.wasmBytes);
-      if (expectedSri) {
-        await verifyBytesSha384(bytes, expectedSri, "@sorane/pdf Wasm bytes");
-        const compiled = await WebAssembly.compile(bytes);
-        await mod.default({ module_or_path: compiled });
-      } else {
-        await mod.default({ module_or_path: bytes });
-      }
+      await initFromBytes(mod, toBytes(options.wasmBytes), expectedSri, "@sorane/pdf Wasm bytes");
     } else {
       const expectedSri = await resolveExpectedIntegrity(options, variant);
       const wasmTarget = options.wasmUrl ?? new URL(`./${variant}/sorane_pdf_bg.wasm`, import.meta.url);
       const url = typeof wasmTarget === "string" ? new URL(wasmTarget, import.meta.url) : wasmTarget;
-      if (url.protocol === "file:" && typeof process !== "undefined" && process.versions?.node) {
+      if (isNodeFileUrl(url)) {
         const { readFile } = await import("node:fs/promises");
-        const bytes = await readFile(url);
-        if (expectedSri) {
-          await verifyBytesSha384(bytes, expectedSri, url.href);
-          const compiled = await WebAssembly.compile(bytes);
-          await mod.default({ module_or_path: compiled });
-        } else {
-          await mod.default({ module_or_path: bytes });
-        }
+        await initFromBytes(mod, await readFile(url), expectedSri, url.href);
       } else if (expectedSri) {
         const res = await fetch(url, {
           integrity: expectedSri,
@@ -193,10 +200,7 @@ export async function initPdf(options = {}) {
         if (!res.ok) {
           throw new Error(`Failed to fetch @sorane/pdf Wasm (${res.status}): ${url.href}`);
         }
-        const bytes = new Uint8Array(await res.arrayBuffer());
-        await verifyBytesSha384(bytes, expectedSri, url.href);
-        const compiled = await WebAssembly.compile(bytes);
-        await mod.default({ module_or_path: compiled });
+        await initFromBytes(mod, new Uint8Array(await res.arrayBuffer()), expectedSri, url.href);
       } else {
         await mod.default({ module_or_path: url });
       }
@@ -372,12 +376,10 @@ export async function verifyPdfSignaturesJson(input, options = {}) {
     throw new TypeError("PAdES verification requires original PDF bytes");
   }
   const mod = await initPdf(options);
-  if (typeof mod.verify_pdf_signatures_json !== "function") {
-    throw new Error('verifyPdfSignaturesJson requires the @sorane/pdf "full" variant');
-  }
+  const verifyFn = requireFullExport(mod, "verify_pdf_signatures_json", "verifyPdfSignaturesJson");
   const bytes = toBytes(input);
   if (options.trust === undefined) {
-    return mod.verify_pdf_signatures_json(bytes);
+    return verifyFn(bytes);
   }
   const {
     trustAnchors,
@@ -408,26 +410,22 @@ export async function verifyPdfSignatures(input, options = {}) {
   return JSON.parse(await verifyPdfSignaturesJson(input, options));
 }
 
-/**
- * Prepare a two-phase PAdES-B-B / PAdES-B-T signature handle for WebCrypto, HSM, or KMS signing.
- * Call `handle.finalize(signatureDer, tsaTokenDer?)` or `handle.free()` when finished.
- */
-export async function preparePadesSignature(
-  pdfBytes,
-  signerCertDer,
-  signOptions = {},
-  options = {},
-) {
-  const mod = await initPdf(options);
-  if (typeof mod.prepare_pades_signature !== "function") {
-    throw new Error('preparePadesSignature requires the @sorane/pdf "full" variant');
+function preparePadesSignatureWithMod(mod, pdfBytes, signerCertDer, signOptions = {}, options = {}) {
+  const prepareFn = requireFullExport(mod, "prepare_pades_signature", "preparePadesSignature");
+  const isObjectOpts = signOptions && typeof signOptions === "object";
+  const chain = toDerArray(
+    options.chainCertsDer ?? (isObjectOpts ? signOptions.chainCertsDer : undefined) ?? [],
+  );
+  let jsonOpts = signOptions;
+  if (isObjectOpts && "chainCertsDer" in signOptions) {
+    const { chainCertsDer: _ignored, ...rest } = signOptions;
+    jsonOpts = rest;
   }
-  const chain = toDerArray(options.chainCertsDer ?? signOptions.chainCertsDer ?? []);
-  const handle = mod.prepare_pades_signature(
+  const handle = prepareFn(
     toBytes(pdfBytes),
     toBytes(signerCertDer),
     chain,
-    serializeOptionalJson(signOptions),
+    serializeOptionalJson(jsonOpts),
   );
   return {
     signedAttrsDer() {
@@ -450,6 +448,20 @@ export async function preparePadesSignature(
       handle.free();
     },
   };
+}
+
+/**
+ * Prepare a two-phase PAdES-B-B / PAdES-B-T signature handle for WebCrypto, HSM, or KMS signing.
+ * Call `handle.finalize(signatureDer, tsaTokenDer?)` or `handle.free()` when finished.
+ */
+export async function preparePadesSignature(
+  pdfBytes,
+  signerCertDer,
+  signOptions = {},
+  options = {},
+) {
+  const mod = await initPdf(options);
+  return preparePadesSignatureWithMod(mod, pdfBytes, signerCertDer, signOptions, options);
 }
 
 /**
@@ -503,7 +515,11 @@ export async function signPdfPadesWebCrypto(pdfBytes, params, options = {}) {
     throw new Error(`Unsupported WebCrypto key algorithm for PAdES: ${String(keyAlg)}`);
   }
 
-  const prepared = await preparePadesSignature(
+  // Initialize once so passing ephemeral wasmBytes/wasmModule cannot re-init and invalidate
+  // the live WasmPreparedPadesSignature handle before finalize().
+  const mod = await initPdf(options);
+  const prepared = preparePadesSignatureWithMod(
+    mod,
     pdfBytes,
     signerCertDer,
     {
@@ -518,7 +534,7 @@ export async function signPdfPadesWebCrypto(pdfBytes, params, options = {}) {
   try {
     const attrs = prepared.signedAttrsDer();
     const rawSig = new Uint8Array(await subtle.sign(webCryptoAlg, privateKey, attrs));
-    const cmsSig = isEcdsa ? await ecdsaP1363ToDer(rawSig, options) : rawSig;
+    const cmsSig = isEcdsa ? mod.ecdsa_p1363_to_der(rawSig) : rawSig;
     finalized = true;
     return prepared.finalize(cmsSig, signatureTimestampTokenDer);
   } finally {
@@ -533,10 +549,8 @@ export async function signPdfPadesWebCrypto(pdfBytes, params, options = {}) {
  */
 export async function appendPdfDss(pdfBytes, dss, options = {}) {
   const mod = await initPdf(options);
-  if (typeof mod.append_pdf_dss !== "function") {
-    throw new Error('appendPdfDss requires the @sorane/pdf "full" variant');
-  }
-  return mod.append_pdf_dss(
+  const appendFn = requireFullExport(mod, "append_pdf_dss", "appendPdfDss");
+  return appendFn(
     toBytes(pdfBytes),
     toDerArray(dss?.certs),
     toDerArray(dss?.crls),
@@ -550,10 +564,12 @@ export async function appendPdfDss(pdfBytes, dss, options = {}) {
  */
 export async function preparePdfDocTimestamp(pdfBytes, docTsOptions = {}, options = {}) {
   const mod = await initPdf(options);
-  if (typeof mod.prepare_pdf_doc_timestamp !== "function") {
-    throw new Error('preparePdfDocTimestamp requires the @sorane/pdf "full" variant');
-  }
-  const handle = mod.prepare_pdf_doc_timestamp(
+  const prepareFn = requireFullExport(
+    mod,
+    "prepare_pdf_doc_timestamp",
+    "preparePdfDocTimestamp",
+  );
+  const handle = prepareFn(
     toBytes(pdfBytes),
     serializeOptionalJson(docTsOptions),
   );

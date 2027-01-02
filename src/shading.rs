@@ -13,8 +13,10 @@
 
 use lopdf::{Dictionary, Document, Object};
 
-use super::color::{PdfColorSpace, PdfFunction, resolve_color_space};
-use crate::util::obj_f64;
+use super::{
+    color::{PdfColorSpace, PdfFunction, resolve_color_space},
+    util::{BitReader, Mat, obj_f64, read_f64_array},
+};
 
 const MAX_SHADING_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SHADING_DIM: u32 = 256;
@@ -61,10 +63,11 @@ pub(crate) fn sample_shading_stops(
     }
 
     let mut stops = Vec::with_capacity(deduped.len());
+    let mut comps_buf = [0.0f64; 16];
     for u in deduped {
         let t = t0 + u * (t1 - t0);
-        let comps = func.eval(&[t])?;
-        let rgb = cs.to_rgb(&comps)?;
+        let n = func.eval_into(&[t], &mut comps_buf)?;
+        let rgb = cs.to_rgb(&comps_buf[..n])?;
         stops.push((u, rgb));
     }
     Some(stops)
@@ -155,57 +158,26 @@ fn rasterize_type1(
     let func_obj = dict.get_deref(b"Function", doc).ok()?;
     let func = PdfFunction::parse(doc, func_obj, 0)?;
 
-    let domain = dict
-        .get_deref(b"Domain", doc)
-        .and_then(Object::as_array)
-        .ok()
-        .and_then(|a| {
-            if a.len() >= 4 {
-                Some([
-                    obj_f64(&a[0])?,
-                    obj_f64(&a[1])?,
-                    obj_f64(&a[2])?,
-                    obj_f64(&a[3])?,
-                ])
-            } else {
-                None
-            }
-        })
-        .unwrap_or([0.0, 1.0, 0.0, 1.0]);
+    let domain = read_f64_array::<4>(doc, dict, b"Domain").unwrap_or([0.0, 1.0, 0.0, 1.0]);
+    let mat =
+        Mat(read_f64_array::<6>(doc, dict, b"Matrix").unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
 
-    let mat = dict
-        .get_deref(b"Matrix", doc)
-        .and_then(Object::as_array)
-        .ok()
-        .and_then(|a| {
-            if a.len() >= 6 {
-                Some([
-                    obj_f64(&a[0])?,
-                    obj_f64(&a[1])?,
-                    obj_f64(&a[2])?,
-                    obj_f64(&a[3])?,
-                    obj_f64(&a[4])?,
-                    obj_f64(&a[5])?,
-                ])
-            } else {
-                None
-            }
-        })
-        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
-
-    let domain_to_svg = mul_mat(pdf_to_svg, mat);
-    let inv = invert_mat(domain_to_svg)?;
+    let domain_to_svg = Mat(pdf_to_svg).mul(mat);
+    let inv = domain_to_svg.invert()?;
 
     let (min_x, min_y, max_x, max_y) = compute_svg_bounds(
         doc,
         dict,
         pdf_to_svg,
-        &[
-            apply_mat(domain_to_svg, domain[0], domain[2]),
-            apply_mat(domain_to_svg, domain[1], domain[2]),
-            apply_mat(domain_to_svg, domain[1], domain[3]),
-            apply_mat(domain_to_svg, domain[0], domain[3]),
-        ],
+        || {
+            [
+                domain_to_svg.apply(domain[0], domain[2]),
+                domain_to_svg.apply(domain[1], domain[2]),
+                domain_to_svg.apply(domain[1], domain[3]),
+                domain_to_svg.apply(domain[0], domain[3]),
+            ]
+            .into_iter()
+        },
         view_w,
         view_h,
     )?;
@@ -215,15 +187,16 @@ fn rasterize_type1(
     let (width_px, height_px) = choose_raster_dims(w_svg, h_svg, 192);
     let mut rgba = vec![0u8; (width_px as usize) * (height_px as usize) * 4];
 
+    let mut vals = [0.0f64; 16];
     for py in 0..height_px {
         let sy = min_y + (f64::from(py) + 0.5) * h_svg / f64::from(height_px);
         for px in 0..width_px {
             let sx = min_x + (f64::from(px) + 0.5) * w_svg / f64::from(width_px);
-            let (u, v) = apply_mat(inv, sx, sy);
+            let (u, v) = inv.apply(sx, sy);
             let off = ((py * width_px + px) as usize) * 4;
             if u >= domain[0] && u <= domain[1] && v >= domain[2] && v <= domain[3] {
-                if let Some(vals) = func.eval(&[u, v])
-                    && let Some([r, g, b]) = cs.to_rgb(&vals)
+                if let Some(n) = func.eval_into(&[u, v], &mut vals)
+                    && let Some([r, g, b]) = cs.to_rgb(&vals[..n])
                 {
                     rgba[off] = r;
                     rgba[off + 1] = g;
@@ -470,12 +443,14 @@ fn rasterize_mesh_shading(
         return None;
     }
 
-    let pts: Vec<(f64, f64)> = triangles
-        .iter()
-        .flat_map(|t| t.iter().map(|v| (v.x, v.y)))
-        .collect();
-    let (min_x, min_y, max_x, max_y) =
-        compute_svg_bounds(doc, dict, pdf_to_svg, &pts, view_w, view_h)?;
+    let (min_x, min_y, max_x, max_y) = compute_svg_bounds(
+        doc,
+        dict,
+        pdf_to_svg,
+        || triangles.iter().flat_map(|t| t.iter().map(|v| (v.x, v.y))),
+        view_w,
+        view_h,
+    )?;
 
     let w_svg = max_x - min_x;
     let h_svg = max_y - min_y;
@@ -513,6 +488,7 @@ fn rasterize_mesh_shading(
         let y0 = p0y.min(p1y).min(p2y).floor().max(0.0) as u32;
         let y1 = p0y.max(p1y).max(p2y).ceil().min(f64::from(height_px - 1)) as u32;
 
+        let mut vals = [0.0f64; 16];
         for py in y0..=y1 {
             let cy = f64::from(py) + 0.5;
             for px in x0..=x1 {
@@ -525,7 +501,8 @@ fn rasterize_mesh_shading(
                         *out_c = w0 * tri[0].comps[c] + w1 * tri[1].comps[c] + w2 * tri[2].comps[c];
                     }
                     let rgb = if let Some(ref f) = func {
-                        f.eval(&interp[..1]).and_then(|v| cs.to_rgb(&v))
+                        f.eval_into(&interp[..1], &mut vals)
+                            .and_then(|n| cs.to_rgb(&vals[..n]))
                     } else {
                         cs.to_rgb(&interp)
                     };
@@ -571,7 +548,7 @@ fn read_bicubic_patch(
         let denom = ((1u64 << bpc_coord) - 1) as f64;
         let x = x_range.0 + (rx as f64 / denom) * (x_range.1 - x_range.0);
         let y = y_range.0 + (ry as f64 / denom) * (y_range.1 - y_range.0);
-        Some(apply_mat(pdf_to_svg, x, y))
+        Some(Mat(pdf_to_svg).apply(x, y))
     };
     let read_col = |br: &mut BitReader<'_>| -> Option<Vec<f64>> {
         let denom = ((1u64 << bpc_comp) - 1) as f64;
@@ -769,7 +746,7 @@ fn read_vertex(
     let coord_denom = ((1u64 << bpc_coord) - 1) as f64;
     let x = x_range.0 + (rx as f64 / coord_denom) * (x_range.1 - x_range.0);
     let y = y_range.0 + (ry as f64 / coord_denom) * (y_range.1 - y_range.0);
-    let (sx, sy) = apply_mat(pdf_to_svg, x, y);
+    let (sx, sy) = Mat(pdf_to_svg).apply(x, y);
 
     let comp_denom = ((1u64 << bpc_comp) - 1) as f64;
     let mut comps = Vec::with_capacity(comp_ranges.len());
@@ -784,61 +761,31 @@ fn read_vertex(
     })
 }
 
-fn compute_svg_bounds(
+fn compute_svg_bounds<F, I>(
     doc: &Document,
     dict: &Dictionary,
     pdf_to_svg: [f64; 6],
-    fallback_pts: &[(f64, f64)],
+    fallback_pts: F,
     view_w: f64,
     view_h: f64,
-) -> Option<(f64, f64, f64, f64)> {
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = if let Ok(bbox) =
-        dict.get_deref(b"BBox", doc).and_then(Object::as_array)
-        && bbox.len() >= 4
-        && let (Some(bx0), Some(by0), Some(bx1), Some(by1)) = (
-            obj_f64(&bbox[0]),
-            obj_f64(&bbox[1]),
-            obj_f64(&bbox[2]),
-            obj_f64(&bbox[3]),
-        ) {
-        let corners = [
-            apply_mat(pdf_to_svg, bx0, by0),
-            apply_mat(pdf_to_svg, bx1, by0),
-            apply_mat(pdf_to_svg, bx1, by1),
-            apply_mat(pdf_to_svg, bx0, by1),
-        ];
-        (
-            corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min),
-            corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min),
-            corners
-                .iter()
-                .map(|c| c.0)
-                .fold(f64::NEG_INFINITY, f64::max),
-            corners
-                .iter()
-                .map(|c| c.1)
-                .fold(f64::NEG_INFINITY, f64::max),
-        )
-    } else {
-        (
-            fallback_pts
-                .iter()
-                .map(|p| p.0)
-                .fold(f64::INFINITY, f64::min),
-            fallback_pts
-                .iter()
-                .map(|p| p.1)
-                .fold(f64::INFINITY, f64::min),
-            fallback_pts
-                .iter()
-                .map(|p| p.0)
-                .fold(f64::NEG_INFINITY, f64::max),
-            fallback_pts
-                .iter()
-                .map(|p| p.1)
-                .fold(f64::NEG_INFINITY, f64::max),
-        )
-    };
+) -> Option<(f64, f64, f64, f64)>
+where
+    F: FnOnce() -> I,
+    I: Iterator<Item = (f64, f64)>,
+{
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        if let Some([bx0, by0, bx1, by1]) = read_f64_array::<4>(doc, dict, b"BBox") {
+            let m = Mat(pdf_to_svg);
+            let corners = [
+                m.apply(bx0, by0),
+                m.apply(bx1, by0),
+                m.apply(bx1, by1),
+                m.apply(bx0, by1),
+            ];
+            bounds_of_points(corners.into_iter())
+        } else {
+            bounds_of_points(fallback_pts())
+        };
     min_x = min_x.clamp(0.0, view_w);
     min_y = min_y.clamp(0.0, view_h);
     max_x = max_x.clamp(0.0, view_w);
@@ -847,6 +794,20 @@ fn compute_svg_bounds(
         return None;
     }
     Some((min_x, min_y, max_x, max_y))
+}
+
+fn bounds_of_points(pts: impl Iterator<Item = (f64, f64)>) -> (f64, f64, f64, f64) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (x, y) in pts {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    (min_x, min_y, max_x, max_y)
 }
 
 fn choose_raster_dims(w_svg: f64, h_svg: f64, max_dim: u32) -> (u32, u32) {
@@ -859,64 +820,4 @@ fn choose_raster_dims(w_svg: f64, h_svg: f64, max_dim: u32) -> (u32, u32) {
 
 fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
     (px - ax) * (by - ay) - (py - ay) * (bx - ax)
-}
-
-fn apply_mat(m: [f64; 6], x: f64, y: f64) -> (f64, f64) {
-    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
-}
-
-fn mul_mat(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
-    [
-        a[0] * b[0] + a[2] * b[1],
-        a[1] * b[0] + a[3] * b[1],
-        a[0] * b[2] + a[2] * b[3],
-        a[1] * b[2] + a[3] * b[3],
-        a[0] * b[4] + a[2] * b[5] + a[4],
-        a[1] * b[4] + a[3] * b[5] + a[5],
-    ]
-}
-
-fn invert_mat(m: [f64; 6]) -> Option<[f64; 6]> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv_det = 1.0 / det;
-    Some([
-        m[3] * inv_det,
-        -m[1] * inv_det,
-        -m[2] * inv_det,
-        m[0] * inv_det,
-        (m[2] * m[5] - m[3] * m[4]) * inv_det,
-        (m[1] * m[4] - m[0] * m[5]) * inv_det,
-    ])
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, bit_pos: 0 }
-    }
-
-    fn read_bits(&mut self, count: usize) -> Option<u64> {
-        if count == 0 || count > 32 {
-            return None;
-        }
-        let total_bits = self.data.len().checked_mul(8)?;
-        if self.bit_pos.checked_add(count)? > total_bits {
-            return None;
-        }
-        let mut val = 0u64;
-        for _ in 0..count {
-            let byte = self.data[self.bit_pos >> 3];
-            let bit = (byte >> (7 - (self.bit_pos & 7))) & 1;
-            val = (val << 1) | u64::from(bit);
-            self.bit_pos += 1;
-        }
-        Some(val)
-    }
 }

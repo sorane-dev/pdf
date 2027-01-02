@@ -206,114 +206,13 @@ fn ecdsa_p1363_to_der_handles_high_bit_and_leading_zeros() {
 }
 
 #[cfg(feature = "pades")]
+mod common;
+
+#[cfg(feature = "pades")]
 mod pades_webcrypto_bridge_tests {
     use super::*;
-    use p256::ecdsa::{DerSignature, Signature, SigningKey, signature::Signer};
-
-    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + body.len());
-        out.push(tag);
-        let len = body.len();
-        if len < 0x80 {
-            out.push(len as u8);
-        } else if len <= 0xFF {
-            out.push(0x81);
-            out.push(len as u8);
-        } else {
-            out.push(0x82);
-            out.extend_from_slice(&(len as u16).to_be_bytes());
-        }
-        out.extend_from_slice(body);
-        out
-    }
-
-    fn der_seq(items: &[Vec<u8>]) -> Vec<u8> {
-        let mut body = Vec::new();
-        for item in items {
-            body.extend_from_slice(item);
-        }
-        der_tlv(0x30, &body)
-    }
-
-    fn der_set(items: &[Vec<u8>]) -> Vec<u8> {
-        let mut body = Vec::new();
-        for item in items {
-            body.extend_from_slice(item);
-        }
-        der_tlv(0x31, &body)
-    }
-
-    fn der_oid(content: &[u8]) -> Vec<u8> {
-        der_tlv(0x06, content)
-    }
-
-    fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
-        let mut body = Vec::with_capacity(1 + bytes.len());
-        body.push(0);
-        body.extend_from_slice(bytes);
-        der_tlv(0x03, &body)
-    }
-
-    fn der_name(cn: &str) -> Vec<u8> {
-        let rdn = der_set(&[der_seq(&[
-            der_oid(&[0x55, 0x04, 0x03]),
-            der_tlv(0x0C, cn.as_bytes()),
-        ])]);
-        der_seq(&[rdn])
-    }
-
-    fn issue_p256_cert(
-        serial: u8,
-        issuer_cn: &str,
-        subject_cn: &str,
-        subject_key: &SigningKey,
-        issuer_key: &SigningKey,
-        is_ca: bool,
-    ) -> Vec<u8> {
-        let sig_alg = der_seq(&[der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02])]);
-        let ec_alg = der_seq(&[
-            der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]),
-            der_oid(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]),
-        ]);
-        let pub_point = subject_key.verifying_key().to_sec1_point(false);
-        let spki = der_seq(&[ec_alg, der_bit_string(pub_point.as_bytes())]);
-        let validity = der_seq(&[
-            der_tlv(0x17, b"250101000000Z"),
-            der_tlv(0x17, b"350101000000Z"),
-        ]);
-        let bc_val = if is_ca {
-            der_seq(&[der_tlv(0x01, &[0xFF])])
-        } else {
-            der_seq(&[])
-        };
-        let bc = der_seq(&[
-            der_oid(&[0x55, 0x1D, 0x13]),
-            der_tlv(0x01, &[0xFF]),
-            der_tlv(0x04, &bc_val),
-        ]);
-        let ku_bits = if is_ca {
-            vec![0x01, 0x06]
-        } else {
-            vec![0x06, 0xC0]
-        };
-        let ku = der_seq(&[
-            der_oid(&[0x55, 0x1D, 0x0F]),
-            der_tlv(0x01, &[0xFF]),
-            der_tlv(0x04, &der_tlv(0x03, &ku_bits)),
-        ]);
-        let tbs = der_seq(&[
-            der_tlv(0xA0, &der_tlv(0x02, &[0x02])), // v3
-            der_tlv(0x02, &[serial]),
-            sig_alg.clone(),
-            der_name(issuer_cn),
-            validity,
-            der_name(subject_cn),
-            spki,
-            der_tlv(0xA3, &der_seq(&[bc, ku])),
-        ]);
-        let sig: DerSignature = issuer_key.sign(&tbs);
-        der_seq(&[tbs, sig_alg, der_bit_string(sig.as_bytes())])
-    }
+    use common::issue_p256_cert;
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 
     #[test]
     fn webcrypto_p1363_two_phase_pades_sign_verify_dss_and_docts_roundtrip() {
@@ -327,6 +226,7 @@ mod pades_webcrypto_bridge_tests {
             &ca_key,
             &ca_key,
             true,
+            None,
         );
         let cert_der = issue_p256_cert(
             2,
@@ -335,6 +235,7 @@ mod pades_webcrypto_bridge_tests {
             &leaf_key,
             &ca_key,
             false,
+            None,
         );
 
         let opts_json = r#"{

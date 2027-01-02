@@ -17,12 +17,14 @@ use crate::{
     render::{self, PdfRenderedPage},
     text,
     util::{
-        decode_pdf_text_string, escape_xml, load_pdf_mem_bounded, looks_like_xml, truncate_chars,
+        DEFAULT_MAX_PDF_BYTES, decode_pdf_text_string, dict_trimmed_text, escape_xml,
+        format_pdf_date as format_pdf_date_shared, load_pdf_mem_bounded, looks_like_xml,
+        truncate_chars_in_place,
     },
     xmp::{self, PdfAConformance},
 };
 
-const MAX_PDF_INSPECT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PDF_INSPECT_BYTES: usize = DEFAULT_MAX_PDF_BYTES;
 const MAX_PDF_STREAM_BYTES: usize = 24 * 1024 * 1024;
 const MAX_EMBEDDED_FILES: usize = 32;
 const MAX_TEXT_PAGES: usize = 64;
@@ -306,9 +308,18 @@ pub fn inspect_pdf_with_password(bytes: &[u8], password: &str) -> Result<PdfInsp
 pub fn inspect_and_render_first_page(
     bytes: &[u8],
 ) -> Result<(PdfInspection, Vec<PdfRenderedPage>), PdfError> {
-    let loaded = load_pdf_bounded(bytes, None)?;
+    inspect_and_render_pages_with_password(bytes, 1, None)
+}
+
+/// Inspect a PDF and render up to `max_pages` from a single parsed/decrypted `lopdf::Document`.
+pub(crate) fn inspect_and_render_pages_with_password(
+    bytes: &[u8],
+    max_pages: usize,
+    password: Option<&str>,
+) -> Result<(PdfInspection, Vec<PdfRenderedPage>), PdfError> {
+    let loaded = load_pdf_bounded(bytes, password)?;
     let info = inspect_loaded_pdf(&loaded);
-    let rendered = render::render_document_pages_svg(&loaded.doc, 1);
+    let rendered = render::render_document_pages_svg(&loaded.doc, max_pages);
     Ok((info, rendered))
 }
 
@@ -333,13 +344,8 @@ fn inspect_loaded_pdf(loaded: &LoadedPdf) -> PdfInspection {
         .get_deref(b"Info", doc)
         .and_then(Object::as_dict)
         .ok();
-    let info_str = |key: &[u8]| -> Option<String> {
-        info_dict
-            .and_then(|d| d.get_deref(key, doc).ok())
-            .and_then(decode_pdf_text_string)
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    };
+    let info_str =
+        |key: &[u8]| -> Option<String> { info_dict.and_then(|d| dict_trimmed_text(doc, d, key)) };
 
     let catalog = doc.catalog().ok();
     let has_dss = catalog.is_some_and(|c| c.has(b"DSS"));
@@ -360,11 +366,7 @@ fn inspect_loaded_pdf(loaded: &LoadedPdf) -> PdfInspection {
             .push("PDF/A 準拠を宣言していますが暗号化辞書 (/Encrypt) が含まれています。".into());
     }
 
-    let language = catalog
-        .and_then(|c| c.get_deref(b"Lang", doc).ok())
-        .and_then(decode_pdf_text_string)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let language = catalog.and_then(|c| dict_trimmed_text(doc, c, b"Lang"));
     let mut output_intents = catalog
         .map(|c| extract_output_intents(doc, c))
         .unwrap_or_default();
@@ -407,10 +409,9 @@ fn inspect_loaded_pdf(loaded: &LoadedPdf) -> PdfInspection {
         if page_texts.len() < MAX_TEXT_PAGES && total_chars < MAX_TOTAL_TEXT_CHARS {
             let remaining = MAX_TOTAL_TEXT_CHARS.saturating_sub(total_chars);
             let (text, mcids) = text::extract_page_text_and_mcids(doc, page_id, remaining);
-            let cleaned = normalize_extracted_text(&text);
-            let bounded = truncate_chars(&cleaned, remaining);
-            total_chars += bounded.chars().count();
-            page_texts.push(bounded);
+            let mut cleaned = normalize_extracted_text(&text);
+            total_chars += truncate_chars_in_place(&mut cleaned, remaining);
+            page_texts.push(cleaned);
             if !mcids.is_empty() {
                 page_mcid_maps.insert(page_num, mcids);
             }
@@ -430,13 +431,19 @@ fn inspect_loaded_pdf(loaded: &LoadedPdf) -> PdfInspection {
     if !structure_tree.is_empty() && !page_mcid_maps.is_empty() {
         let mut logical_by_page: BTreeMap<u32, String> = BTreeMap::new();
         collect_logical_text_by_page(&structure_tree, &mut logical_by_page);
+        let mut logical_budget = MAX_TOTAL_TEXT_CHARS;
         for (pnum, logical_raw) in logical_by_page {
+            if logical_budget == 0 {
+                break;
+            }
             let idx = pnum.saturating_sub(1) as usize;
-            let cleaned = normalize_extracted_text(&logical_raw);
+            let mut cleaned = normalize_extracted_text(&logical_raw);
             if !cleaned.is_empty()
                 && let Some(slot) = page_texts.get_mut(idx)
             {
-                *slot = truncate_chars(&cleaned, MAX_TOTAL_TEXT_CHARS);
+                let used = truncate_chars_in_place(&mut cleaned, logical_budget);
+                logical_budget = logical_budget.saturating_sub(used);
+                *slot = cleaned;
             }
         }
     }
@@ -633,7 +640,7 @@ body{{margin:0;padding:18px;background:#e2e8f0;color:#0f172a;font-family:"Bunsen
         let label_note = info
             .page_labels
             .get(page.page_number.saturating_sub(1) as usize)
-            .filter(|l| !l.is_empty() && l.as_str() != page.page_number.to_string())
+            .filter(|l| !l.is_empty() && l.parse::<u32>().ok() != Some(page.page_number))
             .map(|l| format!(" ({})", escape_xml(l)))
             .unwrap_or_default();
         let _ = writeln!(
@@ -746,7 +753,19 @@ fn extract_page_labels(doc: &Document, catalog: &Dictionary, page_count: usize) 
         return Vec::new();
     };
     let mut ranges: BTreeMap<usize, PageLabelRange> = BTreeMap::new();
-    collect_page_label_tree(doc, pl_dict, &mut ranges, 0);
+    let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut nodes_visited = 0usize;
+    if let Ok(Object::Reference(pl_id)) = catalog.get(b"PageLabels") {
+        visited.insert(*pl_id);
+    }
+    collect_page_label_tree(
+        doc,
+        pl_dict,
+        &mut ranges,
+        &mut visited,
+        &mut nodes_visited,
+        0,
+    );
     if ranges.is_empty() {
         return Vec::new();
     }
@@ -775,11 +794,14 @@ fn collect_page_label_tree(
     doc: &Document,
     node: &Dictionary,
     out: &mut BTreeMap<usize, PageLabelRange>,
+    visited: &mut BTreeSet<ObjectId>,
+    nodes_visited: &mut usize,
     depth: usize,
 ) {
-    if depth > 12 || out.len() >= 256 {
+    if depth > 12 || out.len() >= 256 || *nodes_visited >= 512 {
         return;
     }
+    *nodes_visited += 1;
     if let Ok(nums) = node.get_deref(b"Nums", doc).and_then(Object::as_array) {
         for pair in nums.as_chunks::<2>().0 {
             let Ok(idx) = pair[0].as_i64() else { continue };
@@ -817,8 +839,13 @@ fn collect_page_label_tree(
     }
     if let Ok(kids) = node.get_deref(b"Kids", doc).and_then(Object::as_array) {
         for kid in kids.iter().take(64) {
-            if let Ok((_, Object::Dictionary(kd))) = doc.dereference(kid) {
-                collect_page_label_tree(doc, kd, out, depth + 1);
+            if let Ok((kid_id, Object::Dictionary(kd))) = doc.dereference(kid) {
+                if let Some(id) = kid_id
+                    && !visited.insert(id)
+                {
+                    continue;
+                }
+                collect_page_label_tree(doc, kd, out, visited, nodes_visited, depth + 1);
             }
         }
     }
@@ -923,209 +950,176 @@ fn extract_structure_tree(
     let Ok(k_obj) = root.get_deref(b"K", doc) else {
         return Vec::new();
     };
-    let mut visited = BTreeSet::new();
-    let mut count = 0usize;
+    let mut walker = StructTreeWalker {
+        doc,
+        role_map: &role_map,
+        page_id_to_num,
+        page_mcid_maps,
+        visited: BTreeSet::new(),
+        count: 0,
+    };
+    let items: &[Object] = match k_obj {
+        Object::Array(arr) => arr.as_slice(),
+        other => std::slice::from_ref(other),
+    };
     let mut out = Vec::new();
-    match k_obj {
-        Object::Array(arr) => {
-            for item in arr {
-                if count >= MAX_STRUCT_NODES {
-                    break;
-                }
-                if let Some(node) = parse_struct_elem(
-                    doc,
-                    item,
-                    None,
-                    &role_map,
-                    page_id_to_num,
-                    page_mcid_maps,
-                    &mut visited,
-                    &mut count,
-                    0,
-                ) {
-                    out.push(node);
-                }
-            }
+    for item in items {
+        if walker.count >= MAX_STRUCT_NODES {
+            break;
         }
-        other => {
-            if let Some(node) = parse_struct_elem(
-                doc,
-                other,
-                None,
-                &role_map,
-                page_id_to_num,
-                page_mcid_maps,
-                &mut visited,
-                &mut count,
-                0,
-            ) {
-                out.push(node);
-            }
+        if let Some(node) = walker.parse_elem(item, None, 0) {
+            out.push(node);
         }
     }
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_struct_elem(
-    doc: &Document,
-    obj: &Object,
-    inherited_page: Option<u32>,
-    role_map: &BTreeMap<String, String>,
-    page_id_to_num: &BTreeMap<ObjectId, u32>,
-    page_mcid_maps: &BTreeMap<u32, BTreeMap<i64, String>>,
-    visited: &mut BTreeSet<ObjectId>,
-    count: &mut usize,
-    depth: usize,
-) -> Option<PdfStructureNode> {
-    if depth > MAX_STRUCT_DEPTH || *count >= MAX_STRUCT_NODES {
-        return None;
-    }
-    let dict = match obj {
-        Object::Reference(id) => {
-            if !visited.insert(*id) {
-                return None;
-            }
-            doc.get_dictionary(*id).ok()?
+struct StructTreeWalker<'a> {
+    doc: &'a Document,
+    role_map: &'a BTreeMap<String, String>,
+    page_id_to_num: &'a BTreeMap<ObjectId, u32>,
+    page_mcid_maps: &'a BTreeMap<u32, BTreeMap<i64, String>>,
+    visited: BTreeSet<ObjectId>,
+    count: usize,
+}
+
+impl StructTreeWalker<'_> {
+    fn parse_elem(
+        &mut self,
+        obj: &Object,
+        inherited_page: Option<u32>,
+        depth: usize,
+    ) -> Option<PdfStructureNode> {
+        if depth > MAX_STRUCT_DEPTH || self.count >= MAX_STRUCT_NODES {
+            return None;
         }
-        Object::Dictionary(d) => d,
-        _ => return None,
-    };
-    let raw_role = dict
-        .get_deref(b"S", doc)
-        .and_then(Object::as_name)
-        .ok()
-        .map(|n| String::from_utf8_lossy(n).into_owned())?;
-    let role = role_map.get(&raw_role).cloned().unwrap_or(raw_role);
-    *count += 1;
-
-    let namespace = dict
-        .get_deref(b"NS", doc)
-        .and_then(Object::as_dict)
-        .ok()
-        .and_then(|ns| ns.get_deref(b"NS", doc).ok())
-        .and_then(decode_pdf_text_string)
-        .filter(|s| !s.is_empty());
-    let lang = dict
-        .get_deref(b"Lang", doc)
-        .ok()
-        .and_then(decode_pdf_text_string)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let alt = dict
-        .get_deref(b"Alt", doc)
-        .ok()
-        .and_then(decode_pdf_text_string)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let actual_text = dict
-        .get_deref(b"ActualText", doc)
-        .ok()
-        .and_then(decode_pdf_text_string)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let page_number = dict
-        .get(b"Pg")
-        .and_then(Object::as_reference)
-        .ok()
-        .and_then(|pid| page_id_to_num.get(&pid).copied())
-        .or(inherited_page);
-
-    let mut own_text = String::new();
-    let mut children = Vec::new();
-    if let Ok(k_obj) = dict.get_deref(b"K", doc) {
-        let items: Vec<&Object> = match k_obj {
-            Object::Array(arr) => arr.iter().take(MAX_STRUCT_K_ITEMS).collect(),
-            single => vec![single],
-        };
-        let append_mcid_text = |own_text: &mut String, t: &str| {
-            if own_text.len() >= MAX_STRUCT_OWN_TEXT_BYTES {
-                return;
-            }
-            if !own_text.is_empty() && !own_text.ends_with(' ') && !t.starts_with(' ') {
-                own_text.push(' ');
-            }
-            let remaining = MAX_STRUCT_OWN_TEXT_BYTES.saturating_sub(own_text.len());
-            if t.len() <= remaining {
-                own_text.push_str(t);
-            } else {
-                let mut cut = remaining;
-                while cut > 0 && !t.is_char_boundary(cut) {
-                    cut -= 1;
+        let dict = match obj {
+            Object::Reference(id) => {
+                if !self.visited.insert(*id) {
+                    return None;
                 }
-                own_text.push_str(&t[..cut]);
+                self.doc.get_dictionary(*id).ok()?
             }
+            Object::Dictionary(d) => d,
+            _ => return None,
         };
-        for item in items {
-            if *count >= MAX_STRUCT_NODES {
-                break;
-            }
-            match item {
-                Object::Integer(mcid) => {
-                    if own_text.len() < MAX_STRUCT_OWN_TEXT_BYTES
-                        && let Some(pnum) = page_number
-                        && let Some(t) = page_mcid_maps.get(&pnum).and_then(|m| m.get(mcid))
-                    {
-                        append_mcid_text(&mut own_text, t);
+        let raw_role = dict
+            .get_deref(b"S", self.doc)
+            .and_then(Object::as_name)
+            .ok()
+            .map(|n| String::from_utf8_lossy(n).into_owned())?;
+        let role = self.role_map.get(&raw_role).cloned().unwrap_or(raw_role);
+        self.count += 1;
+
+        let namespace = dict
+            .get_deref(b"NS", self.doc)
+            .and_then(Object::as_dict)
+            .ok()
+            .and_then(|ns| ns.get_deref(b"NS", self.doc).ok())
+            .and_then(decode_pdf_text_string)
+            .filter(|s| !s.is_empty());
+        let lang = dict_trimmed_text(self.doc, dict, b"Lang");
+        let alt = dict_trimmed_text(self.doc, dict, b"Alt");
+        let actual_text = dict_trimmed_text(self.doc, dict, b"ActualText");
+        let page_number = dict
+            .get(b"Pg")
+            .and_then(Object::as_reference)
+            .ok()
+            .and_then(|pid| self.page_id_to_num.get(&pid).copied())
+            .or(inherited_page);
+
+        let mut own_text = String::new();
+        let mut children = Vec::new();
+        if let Ok(k_obj) = dict.get_deref(b"K", self.doc) {
+            let items: &[Object] = match k_obj {
+                Object::Array(arr) => &arr[..arr.len().min(MAX_STRUCT_K_ITEMS)],
+                single => std::slice::from_ref(single),
+            };
+            let append_mcid_text = |own_text: &mut String, t: &str| {
+                if own_text.len() >= MAX_STRUCT_OWN_TEXT_BYTES {
+                    return;
+                }
+                if !own_text.is_empty() && !own_text.ends_with(' ') && !t.starts_with(' ') {
+                    own_text.push(' ');
+                }
+                let remaining = MAX_STRUCT_OWN_TEXT_BYTES.saturating_sub(own_text.len());
+                if t.len() <= remaining {
+                    own_text.push_str(t);
+                } else {
+                    let mut cut = remaining;
+                    while cut > 0 && !t.is_char_boundary(cut) {
+                        cut -= 1;
                     }
+                    own_text.push_str(&t[..cut]);
                 }
-                _ => {
-                    let resolved = match item {
-                        Object::Reference(id) => doc.get_object(*id).ok(),
-                        other => Some(other),
-                    };
-                    if let Some(Object::Dictionary(d)) = resolved
-                        && d.get_deref(b"Type", doc)
-                            .and_then(Object::as_name)
-                            .is_ok_and(|t| t == b"MCR")
-                    {
-                        let mcr_page = d
-                            .get(b"Pg")
-                            .and_then(Object::as_reference)
-                            .ok()
-                            .and_then(|pid| page_id_to_num.get(&pid).copied())
-                            .or(page_number);
+            };
+            for item in items {
+                if self.count >= MAX_STRUCT_NODES {
+                    break;
+                }
+                match item {
+                    Object::Integer(mcid) => {
                         if own_text.len() < MAX_STRUCT_OWN_TEXT_BYTES
-                            && let Some(pnum) = mcr_page
-                            && let Ok(mcid) = d.get_deref(b"MCID", doc).and_then(Object::as_i64)
-                            && let Some(t) = page_mcid_maps.get(&pnum).and_then(|m| m.get(&mcid))
+                            && let Some(pnum) = page_number
+                            && let Some(t) =
+                                self.page_mcid_maps.get(&pnum).and_then(|m| m.get(mcid))
                         {
                             append_mcid_text(&mut own_text, t);
                         }
-                    } else if let Some(child) = parse_struct_elem(
-                        doc,
-                        item,
-                        page_number,
-                        role_map,
-                        page_id_to_num,
-                        page_mcid_maps,
-                        visited,
-                        count,
-                        depth + 1,
-                    ) {
-                        children.push(child);
+                    }
+                    _ => {
+                        let resolved = match item {
+                            Object::Reference(id) => self.doc.get_object(*id).ok(),
+                            other => Some(other),
+                        };
+                        if let Some(Object::Dictionary(d)) = resolved
+                            && d.get_deref(b"Type", self.doc)
+                                .and_then(Object::as_name)
+                                .is_ok_and(|t| t == b"MCR")
+                        {
+                            let mcr_page = d
+                                .get(b"Pg")
+                                .and_then(Object::as_reference)
+                                .ok()
+                                .and_then(|pid| self.page_id_to_num.get(&pid).copied())
+                                .or(page_number);
+                            if own_text.len() < MAX_STRUCT_OWN_TEXT_BYTES
+                                && let Some(pnum) = mcr_page
+                                && let Ok(mcid) =
+                                    d.get_deref(b"MCID", self.doc).and_then(Object::as_i64)
+                                && let Some(t) =
+                                    self.page_mcid_maps.get(&pnum).and_then(|m| m.get(&mcid))
+                            {
+                                append_mcid_text(&mut own_text, t);
+                            }
+                        } else if let Some(child) = self.parse_elem(item, page_number, depth + 1) {
+                            children.push(child);
+                        }
                     }
                 }
             }
         }
+
+        let trimmed = own_text.trim();
+        let text = if trimmed.is_empty() {
+            None
+        } else {
+            let mut s = trimmed.to_owned();
+            truncate_chars_in_place(&mut s, 8192);
+            Some(s)
+        };
+
+        Some(PdfStructureNode {
+            role,
+            namespace,
+            lang,
+            alt,
+            actual_text,
+            page_number,
+            text,
+            children,
+        })
     }
-
-    let text = if own_text.trim().is_empty() {
-        None
-    } else {
-        Some(truncate_chars(own_text.trim(), 8192))
-    };
-
-    Some(PdfStructureNode {
-        role,
-        namespace,
-        lang,
-        alt,
-        actual_text,
-        page_number,
-        text,
-        children,
-    })
 }
 
 fn collect_logical_text_by_page(nodes: &[PdfStructureNode], by_page: &mut BTreeMap<u32, String>) {
@@ -1150,16 +1144,14 @@ fn collect_logical_text_by_page(nodes: &[PdfStructureNode], by_page: &mut BTreeM
                 | "BlockQuote"
                 | "Figure"
         );
+        let mut replaced_by_actual_text = false;
         if let Some(pnum) = node.page_number {
-            let chunk = node
-                .actual_text
-                .as_deref()
-                .or(node.text.as_deref())
-                .or_else(|| {
-                    (node.role == "Figure")
-                        .then_some(node.alt.as_deref())
-                        .flatten()
-                });
+            let actual = node.actual_text.as_deref().filter(|t| !t.trim().is_empty());
+            let chunk = actual.or(node.text.as_deref()).or_else(|| {
+                (node.role == "Figure")
+                    .then_some(node.alt.as_deref())
+                    .flatten()
+            });
             if let Some(t) = chunk
                 && !t.trim().is_empty()
             {
@@ -1171,9 +1163,14 @@ fn collect_logical_text_by_page(nodes: &[PdfStructureNode], by_page: &mut BTreeM
                 if is_block {
                     entry.push('\n');
                 }
+                if actual.is_some() {
+                    replaced_by_actual_text = true;
+                }
             }
         }
-        collect_logical_text_by_page(&node.children, by_page);
+        if !replaced_by_actual_text {
+            collect_logical_text_by_page(&node.children, by_page);
+        }
     }
 }
 
@@ -1293,23 +1290,13 @@ fn extract_embedded_files(doc: &Document) -> Vec<PdfEmbeddedFile> {
         else {
             continue;
         };
-        let name = dict
-            .get_deref(b"UF", doc)
-            .or_else(|_| dict.get_deref(b"F", doc))
-            .ok()
-            .and_then(|o| lopdf::decode_text_string(o).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        let name = dict_trimmed_text(doc, dict, b"UF")
+            .or_else(|| dict_trimmed_text(doc, dict, b"F"))
             .unwrap_or_else(|| format!("embedded-{}.bin", out.len() + 1));
         if !seen_names.insert(name.clone()) {
             continue;
         }
-        let description = dict
-            .get_deref(b"Desc", doc)
-            .ok()
-            .and_then(|o| lopdf::decode_text_string(o).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let description = dict_trimmed_text(doc, dict, b"Desc");
         let af_relationship = dict
             .get_deref(b"AFRelationship", doc)
             .and_then(Object::as_name)
@@ -1361,7 +1348,11 @@ fn classify_embedded_artifact(
 ) -> Option<&'static str> {
     let lower_name = name.trim().to_ascii_lowercase();
     let lower_mime = mime_type.map(|m| m.trim().to_ascii_lowercase());
-    let head = std::str::from_utf8(&raw[..raw.len().min(4096)]).unwrap_or("");
+    let prefix = &raw[..raw.len().min(4096)];
+    let head = match std::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(err) => std::str::from_utf8(&prefix[..err.valid_up_to()]).unwrap_or(""),
+    };
 
     if lower_name.ends_with(".abnf") || lower_mime.as_deref() == Some("text/abnf") {
         return Some("abnf-grammar");
@@ -1433,37 +1424,7 @@ fn normalize_extracted_text(raw: &str) -> String {
 }
 
 fn format_pdf_date(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let body = trimmed.strip_prefix("D:").unwrap_or(trimmed);
-    let body_bytes = body.as_bytes();
-    if body_bytes.len() >= 14 && body_bytes[..14].iter().all(u8::is_ascii_digit) {
-        let base = format!(
-            "{}-{}-{} {}:{}:{}",
-            &body[0..4],
-            &body[4..6],
-            &body[6..8],
-            &body[8..10],
-            &body[10..12],
-            &body[12..14]
-        );
-        let tz = body[14..].trim();
-        if tz.is_empty() {
-            return base;
-        }
-        if tz == "Z" {
-            return format!("{base}Z");
-        }
-        let clean_tz = tz.replace('\'', "");
-        let tz_bytes = clean_tz.as_bytes();
-        if tz_bytes.len() >= 5
-            && matches!(tz_bytes[0], b'+' | b'-')
-            && tz_bytes[1..5].iter().all(u8::is_ascii_digit)
-        {
-            return format!("{base} {}:{}", &clean_tz[0..3], &clean_tz[3..5]);
-        }
-        return format!("{base} {clean_tz}");
-    }
-    trimmed.to_owned()
+    format_pdf_date_shared(raw, true)
 }
 
 #[cfg(test)]

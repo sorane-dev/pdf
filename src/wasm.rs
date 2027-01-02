@@ -219,11 +219,7 @@ impl WasmPreparedPadesSignature {
             .inner
             .as_ref()
             .ok_or_else(|| JsValue::from_str("prepared PAdES signature already finalized"))?;
-        inner
-            .byte_range()
-            .iter()
-            .map(|&v| u32::try_from(v).map_err(|_| JsValue::from_str("ByteRange exceeds u32")))
-            .collect()
+        byte_range_to_u32(inner.byte_range())
     }
 
     /// Finalize the PAdES-signed PDF with the raw DER signature bytes (and optional RFC 3161 TSA token DER).
@@ -307,11 +303,7 @@ impl WasmPreparedDocTimestamp {
             .inner
             .as_ref()
             .ok_or_else(|| JsValue::from_str("prepared DocTimeStamp already finalized"))?;
-        inner
-            .byte_range()
-            .iter()
-            .map(|&v| u32::try_from(v).map_err(|_| JsValue::from_str("ByteRange exceeds u32")))
-            .collect()
+        byte_range_to_u32(inner.byte_range())
     }
 
     /// Build a DER-encoded RFC 3161 `TimeStampReq` covering the Document TimeStamp ByteRange.
@@ -352,6 +344,14 @@ pub fn prepare_pdf_doc_timestamp(
     Ok(WasmPreparedDocTimestamp {
         inner: Some(prepared),
     })
+}
+
+#[cfg(feature = "pades")]
+fn byte_range_to_u32(range: [usize; 4]) -> Result<Vec<u32>, JsValue> {
+    range
+        .iter()
+        .map(|&v| u32::try_from(v).map_err(|_| JsValue::from_str("ByteRange exceeds u32")))
+        .collect()
 }
 
 #[cfg(feature = "pades")]
